@@ -40,19 +40,15 @@ mirror_name: my_mirror
 store_naive_timestamps_as_timezone: UTC   # defaults to UTC; see "Timestamps and timezones"
 
 source:
-  host: pg-host
-  port: 5432
+  server: pg_main          # PG_PG_MAIN_* keys in the secrets file
+  role: replication        # PG_PG_MAIN_REPLICATION_USER / _PASSWORD
   database: my_database
-  user: replication_user
-  password: secret
   schema: public
 
 destination:
-  host: ch-host
-  port: 8123
+  server: ch_main          # CH_CH_MAIN_* keys in the secrets file
+  role: writer             # CH_CH_MAIN_WRITER_USER / _PASSWORD
   database: my_ch_database
-  user: default
-  password: secret
 
 settings:
   batch_size: 100000         # CDC rows per HTTP POST to ClickHouse before flush
@@ -66,6 +62,46 @@ tables:
   - orders
   - products
 ```
+
+### Credentials
+
+Hosts, ports, TLS settings, users and passwords never go in the YAML. The
+config names a logical `server:` and a `role:`, and both are looked up in a
+secrets file of `KEY=VALUE` lines (`#` comments allowed). Point at it with
+`--secrets-file PATH`, or `PG2CH_SECRETS_FILE=PATH`. There is no default path.
+
+```ini
+# PostgreSQL server "pg_main"
+PG_PG_MAIN_HOST=pg-host
+PG_PG_MAIN_PORT=5432
+PG_PG_MAIN_SSLMODE=verify-full            # optional; libpq default otherwise
+PG_PG_MAIN_REPLICATION_USER=replication_user
+PG_PG_MAIN_REPLICATION_PASSWORD=secret
+
+# ClickHouse server "ch_main"
+CH_CH_MAIN_HOST=ch-host
+CH_CH_MAIN_PORT=8443
+CH_CH_MAIN_SECURE=true                    # true = HTTPS, false = HTTP; required
+CH_CH_MAIN_CA_CERT=/etc/ssl/my-ca.pem     # required when SECURE=true
+CH_CH_MAIN_WRITER_USER=default
+CH_CH_MAIN_WRITER_PASSWORD=secret
+```
+
+Server and role names are upper-cased into the key. A missing file, a missing
+key or a malformed line stops the run and names what is missing. There are no
+fallback values, because a fallback is how a stale password keeps being used
+without anyone noticing. Rotating a password, moving to HTTPS or switching to
+another server is then an edit of this one file.
+
+`CH_<S>_CA_CERT` is trusted in addition to the system store, for a
+certificate signed by a private CA. `PG_<S>_SSLMODE` applies to pg2ch_cdc's
+own connections. ClickHouse's `postgresql()` connections, used by initial
+loads and diff snapshots, do not take it from there.
+
+**Deprecated:** literal `host:` / `port:` / `user:` / `password:` in a
+section are still accepted for one transition release, with a warning on
+every run. A section must use exactly one of the two forms; both or neither
+is an error.
 
 ### Run
 
@@ -339,19 +375,15 @@ mirror_name: my_mirror
 store_naive_timestamps_as_timezone: UTC   # must match the mirror config
 
 source:
-  host: pg-host
-  port: 5432
+  server: pg_main          # PG_PG_MAIN_* keys in the secrets file
+  role: replication        # PG_PG_MAIN_REPLICATION_USER / _PASSWORD
   database: my_database
-  user: my_user
-  password: secret
   schema: public
 
 destination:
-  host: ch-host
-  port: 8123
+  server: ch_main          # CH_CH_MAIN_* keys in the secrets file
+  role: writer             # CH_CH_MAIN_WRITER_USER / _PASSWORD
   database: my_ch_database
-  user: default
-  password: secret
 
 # Optional: separate database for temporary snapshot tables (default: destination database)
 temp_database: temp

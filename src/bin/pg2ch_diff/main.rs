@@ -8,7 +8,7 @@ mod col_types;
 mod config;
 mod diff;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -25,6 +25,11 @@ struct Cli {
     /// Plain output (no timestamp/level prefix). Use when running under Airflow.
     #[arg(long)]
     plain: bool,
+
+    /// Secrets file that `server:` + `role:` in the config are resolved from.
+    /// Defaults to $PG2CH_SECRETS_FILE; there is no built-in path.
+    #[arg(long)]
+    secrets_file: Option<PathBuf>,
 
     /// Skip snapshot creation, reuse existing temp table from a previous run.
     #[arg(long)]
@@ -58,7 +63,10 @@ fn main() -> Result<()> {
     }
 
     let config = DiffConfig::load(&cli.config)?;
-    let results = run_diff(&config, cli.skip_snapshot, cli.keep_snapshot)?;
+    let secrets_file = pg2ch_cdc::config::secrets_file_path(cli.secrets_file.as_deref());
+    let (pg, ch) = pg2ch_cdc::config::resolve_endpoints(&config.source, &config.destination, secrets_file.as_deref())
+        .with_context(|| format!("In diff config: {}", cli.config.display()))?;
+    let results = run_diff(&config, &pg, &ch, cli.skip_snapshot, cli.keep_snapshot)?;
 
     // ── Summary ─────────────────────────────────────────────────────────
     println!();

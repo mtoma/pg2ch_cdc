@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::time::Instant;
 use tracing::{info, warn};
 
-use pg2ch_cdc::clickhouse::{datetime_timezone, ChClient};
+use pg2ch_cdc::clickhouse::{datetime_timezone, postgresql_args, ChClient};
+use pg2ch_cdc::config::{ChEndpoint, PgEndpoint};
 use pg2ch_cdc::pg::PgClient;
 
 use crate::col_types::{self, Column};
@@ -32,19 +33,16 @@ pub enum DiffStatus {
     Error { detail: String },
 }
 
-pub fn run_diff(config: &DiffConfig, skip_snapshot: bool, keep_snapshot: bool) -> Result<Vec<TableResult>> {
-    let src = &config.source;
-    let dst = &config.destination;
-
-    let pg = PgClient::connect(&src.host, src.port, &src.database, &src.user, &src.password)?;
-    let ch = ChClient::new(&dst.host, dst.port, &dst.user, &dst.password, config.ch_timeout_secs, &config.store_naive_timestamps_as_timezone);
+pub fn run_diff(config: &DiffConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint, skip_snapshot: bool, keep_snapshot: bool) -> Result<Vec<TableResult>> {
+    let pg = PgClient::connect(pg_ep)?;
+    let ch = ChClient::new(ch_ep, config.ch_timeout_secs, &config.store_naive_timestamps_as_timezone)?;
 
     let mut results: Vec<TableResult> = Vec::new();
 
     for table_diff in &config.tables {
         info!("─── {} (level: {:?}) ───", table_diff.name, table_diff.level);
 
-        let result = match diff_table(&pg, &ch, config, table_diff, skip_snapshot, keep_snapshot) {
+        let result = match diff_table(&pg, &ch, pg_ep, ch_ep, config, table_diff, skip_snapshot, keep_snapshot) {
             Ok(r) => r,
             Err(e) => TableResult {
                 table: table_diff.name.clone(),
@@ -90,6 +88,8 @@ fn format_number(n: i64) -> String {
 fn diff_table(
     pg: &PgClient,
     ch: &ChClient,
+    pg_ep: &PgEndpoint,
+    ch_ep: &ChEndpoint,
     config: &DiffConfig,
     table_diff: &TableDiff,
     skip_snapshot: bool,
@@ -286,8 +286,8 @@ fn diff_table(
     let snapshot_table = config.snapshot_table_name(table);
     let src = &config.source;
     let pg_func = format!(
-        "postgresql('{}:{}', '{}', '{}', '{}', '{}', '{}')",
-        src.host, src.port, src.database, table, src.user, src.password, src.schema
+        "postgresql({})",
+        postgresql_args(pg_ep, table, &src.schema)
     );
     let pk_order = pk_names.join(", ");
 
@@ -346,8 +346,7 @@ fn diff_table(
 
         // Spawn progress monitor thread
         let snap_table_clone = snapshot_table.clone();
-        let dst = &config.destination;
-        let monitor_ch = ChClient::new(&dst.host, dst.port, &dst.user, &dst.password, 60, &config.store_naive_timestamps_as_timezone);
+        let monitor_ch = ChClient::new(ch_ep, 60, &config.store_naive_timestamps_as_timezone)?;
         let pg_est_for_monitor = pg_est_count;
         let stop_monitor = Arc::new(AtomicBool::new(false));
         let stop_flag = stop_monitor.clone();

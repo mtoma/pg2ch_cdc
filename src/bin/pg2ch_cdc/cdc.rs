@@ -78,6 +78,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 
 use pg2ch_cdc::clickhouse::{CdcBatch, ChClient};
+use pg2ch_cdc::config::{ChEndpoint, PgEndpoint};
 use pg2ch_cdc::pg::PgClient;
 use pg2ch_cdc::pgoutput::{decode_pgoutput, PgoutputMessage, RelationInfo};
 use pg2ch_cdc::clickhouse::RowKind;
@@ -173,15 +174,8 @@ fn parse_truncate_rel_ids(data: &[u8]) -> Vec<u32> {
 // ── CDC configuration ───────────────────────────────────────────────────
 
 pub struct CdcConfig {
-    pub pg_host: String,
-    pub pg_port: u16,
-    pub pg_user: String,
-    pub pg_password: String,
-    pub pg_database: String,
-    pub ch_host: String,
-    pub ch_port: u16,
-    pub ch_user: String,
-    pub ch_password: String,
+    pub pg: PgEndpoint,
+    pub ch: ChEndpoint,
     pub slot: String,
     pub publication: String,
     /// PG table name → CH table name (e.g. "csco_ipcd" → "db_providers_2.csco_ipcd")
@@ -349,7 +343,7 @@ fn process_message(
 /// Any WAL accumulated during processing is left for the next run.
 pub fn drain_cdc(cfg: &CdcConfig) -> Result<u64> {
     // ── 1. Determine target LSN ─────────────────────────────────────────
-    let pg = PgClient::connect(&cfg.pg_host, cfg.pg_port, &cfg.pg_database, &cfg.pg_user, &cfg.pg_password)?;
+    let pg = PgClient::connect(&cfg.pg)?;
 
     let target_lsn = if let Some(ref lsn_str) = cfg.target_lsn {
         let lsn = parse_lsn(lsn_str)?;
@@ -386,7 +380,7 @@ pub fn drain_cdc(cfg: &CdcConfig) -> Result<u64> {
     // Keep pg alive — used for pg_stat_replication progress queries during CDC
 
     // ── 2. Create ChClient and per-table batches ────────────────────────
-    let ch = ChClient::new(&cfg.ch_host, cfg.ch_port, &cfg.ch_user, &cfg.ch_password, cfg.ch_timeout_secs, &cfg.timezone);
+    let ch = ChClient::new(&cfg.ch, cfg.ch_timeout_secs, &cfg.timezone)?;
 
     let mut batches: HashMap<String, CdcBatch> = HashMap::new();
     for (pg_table, ch_table) in &cfg.tables {
@@ -471,11 +465,13 @@ pub fn drain_cdc(cfg: &CdcConfig) -> Result<u64> {
     info!("Prepared {} table batches for CDC", batches.len());
 
     // ── 3. Connect replication and start streaming ──────────────────────
-    let dsn = format!(
-        "host={} port={} dbname={} user={} password={} replication=database \
-         keepalives=1 keepalives_idle=30 keepalives_interval=10 keepalives_count=3",
-        cfg.pg_host, cfg.pg_port, cfg.pg_database, cfg.pg_user, cfg.pg_password
-    );
+    let dsn = pg2ch_cdc::pg::conninfo(&cfg.pg, &[
+        ("replication", "database"),
+        ("keepalives", "1"),
+        ("keepalives_idle", "30"),
+        ("keepalives_interval", "10"),
+        ("keepalives_count", "3"),
+    ]);
     let conn = libpq::Connection::new(&dsn).context("Failed to connect to PostgreSQL (replication)")?;
     if conn.status() != libpq::connection::Status::Ok {
         bail!(

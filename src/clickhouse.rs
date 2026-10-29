@@ -6,10 +6,15 @@
 use anyhow::{bail, Context, Result};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::config::{ChEndpoint, PgEndpoint};
+
 // ── ClickHouse HTTP client ──────────────────────────────────────────────
 
 pub struct ChClient {
     http: reqwest::blocking::Client,
+    /// Extra CA to trust for HTTPS (an internal CA is not in the system store).
+    /// Kept so one-shot clients (`query_with_timeout`) trust it too.
+    ca_cert: Option<reqwest::Certificate>,
     base_url: String,
     user: String,
     password: String,
@@ -22,27 +27,27 @@ pub struct ChClient {
 }
 
 impl ChClient {
-    pub fn new(
-        host: &str,
-        port: u16,
-        user: &str,
-        password: &str,
-        timeout_secs: u64,
-        timezone: &str,
-    ) -> Self {
-        Self {
-            http: reqwest::blocking::Client::builder()
-                .timeout(std::time::Duration::from_secs(timeout_secs))
-                .build()
-                .expect("Failed to build HTTP client"),
-            base_url: format!("http://{}:{}", host, port),
-            user: user.to_string(),
-            password: password.to_string(),
+    pub fn new(ep: &ChEndpoint, timeout_secs: u64, timezone: &str) -> Result<Self> {
+        let ca_cert = match &ep.ca_cert {
+            Some(path) => {
+                let pem = std::fs::read(path)
+                    .with_context(|| format!("Failed to read ClickHouse CA certificate: {}", path.display()))?;
+                Some(reqwest::Certificate::from_pem(&pem)
+                    .with_context(|| format!("Not a PEM certificate: {}", path.display()))?)
+            }
+            None => None,
+        };
+        Ok(Self {
+            http: build_http(timeout_secs, ca_cert.as_ref())?,
+            ca_cert,
+            base_url: base_url(ep),
+            user: ep.user.clone(),
+            password: ep.password.clone(),
             settings: format!(
                 "session_timezone={}&date_time_input_format=best_effort",
                 urlencoding_encode(timezone)
             ),
-        }
+        })
     }
 
     /// `{base_url}/?{settings}` — the endpoint every request goes to.
@@ -73,10 +78,7 @@ impl ChClient {
     /// can exceed the configured `ch_timeout_secs`.
     pub fn query_with_timeout(&self, sql: &str, timeout_secs: u64) -> Result<String> {
         let sql_preview: String = sql.chars().take(200).collect();
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(timeout_secs))
-            .build()
-            .context("Failed to build long-timeout HTTP client")?;
+        let client = build_http(timeout_secs, self.ca_cert.as_ref())?;
         let resp = client
             .post(self.url())
             .basic_auth(&self.user, Some(&self.password))
@@ -123,6 +125,44 @@ impl ChClient {
         }
         Ok(())
     }
+}
+
+/// `http://host:port`, or `https://` for a secure endpoint.
+fn base_url(ep: &ChEndpoint) -> String {
+    let scheme = if ep.secure { "https" } else { "http" };
+    format!("{}://{}:{}", scheme, ep.host, ep.port)
+}
+
+fn build_http(timeout_secs: u64, ca_cert: Option<&reqwest::Certificate>) -> Result<reqwest::blocking::Client> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+    if let Some(cert) = ca_cert {
+        builder = builder.add_root_certificate(cert.clone());
+    }
+    builder.build().context("Failed to build HTTP client")
+}
+
+/// A ClickHouse single-quoted string literal: `\` and `'` backslash-escaped.
+pub fn sql_string(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+}
+
+/// The six arguments of `postgresql(...)` / `ENGINE = PostgreSQL(...)` for one
+/// table, every one quoted. sslmode cannot be passed here: ClickHouse's own
+/// connection to PostgreSQL does not take it from these arguments.
+pub fn postgresql_args(ep: &PgEndpoint, table: &str, schema: &str) -> String {
+    [
+        format!("{}:{}", ep.host, ep.port).as_str(),
+        &ep.database,
+        table,
+        &ep.user,
+        &ep.password,
+        schema,
+    ]
+    .iter()
+    .map(|v| sql_string(v))
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 /// Which kind of row is being appended — sets `_pg2ch_is_deleted` and the counter.
@@ -502,6 +542,53 @@ pub(crate) fn tsv_escape_into(buf: &mut String, val: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ch_ep(secure: bool, ca_cert: Option<&str>) -> ChEndpoint {
+        ChEndpoint {
+            host: "ch.example".into(), port: 8443, user: "u".into(), password: "p".into(),
+            secure, ca_cert: ca_cert.map(std::path::PathBuf::from),
+        }
+    }
+
+    #[test]
+    fn scheme_follows_secure() {
+        assert_eq!(base_url(&ch_ep(false, None)), "http://ch.example:8443");
+        assert_eq!(base_url(&ch_ep(true, None)), "https://ch.example:8443");
+    }
+
+    #[test]
+    fn loads_a_pem_ca() {
+        let pem = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test_ca.pem");
+        let ch = ChClient::new(&ch_ep(true, Some(pem)), 5, "UTC").unwrap();
+        assert!(ch.ca_cert.is_some());
+        assert!(ch.url().starts_with("https://ch.example:8443/?"));
+    }
+
+    #[test]
+    fn missing_ca_file_fails_and_names_it() {
+        let e = ChClient::new(&ch_ep(true, Some("/nonexistent/ca.pem")), 5, "UTC").err().unwrap();
+        assert!(format!("{:#}", e).contains("/nonexistent/ca.pem"), "{:#}", e);
+    }
+
+    #[test]
+    fn non_pem_ca_fails() {
+        let not_pem = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        assert!(ChClient::new(&ch_ep(true, Some(not_pem)), 5, "UTC").is_err());
+    }
+
+    #[test]
+    fn sql_string_escapes_quote_and_backslash() {
+        assert_eq!(sql_string(r"a'b\c"), r"'a\'b\\c'");
+    }
+
+    #[test]
+    fn postgresql_args_quotes_everything() {
+        let ep = PgEndpoint {
+            host: "pg".into(), port: 5432, database: "db".into(), user: "u".into(),
+            password: "p'w".into(), sslmode: Some("require".into()),
+        };
+        assert_eq!(postgresql_args(&ep, "t", "s"), r"'pg:5432', 'db', 't', 'u', 'p\'w', 's'");
+    }
 
     #[test]
     fn pins_the_types_describe_actually_returns() {

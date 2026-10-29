@@ -2,12 +2,13 @@
 
 | File | Purpose |
 |------|---------|
-| `main.rs` | CLI (`--config`, `--plain`), tracing init, entry point |
-| `config.rs` | YAML config parsing (serde), mandatory `timezone:` validation, publication/slot/table naming |
+| `main.rs` | CLI (`--config`, `--plain`, `--secrets-file`), tracing init, entry point |
+| `config.rs` | YAML config parsing (serde), mandatory `timezone:` validation, publication/slot/table naming, `server:`/`role:` → `PgEndpoint`/`ChEndpoint` resolution |
+| `secrets.rs` | Secrets file reader (`KEY=VALUE`), strict: missing file/key or malformed line is fatal |
 | `orchestrator.rs` | Diff report, create tables, parallel initial loads with progress monitoring, snapshot LSN, partial load detection, drain CDC, post-CDC integrity check |
 | `cdc.rs` | Replication protocol: start slot, read WAL, multi-table message routing, drain to target LSN |
-| `clickhouse.rs` | HTTP client (pins `session_timezone` on every request), CdcBatch accumulator, TSV escaping, DateTime type-string timezone pinning |
-| `pg.rs` | Thin libpq wrapper: `execute(sql)` and `query(sql) → Vec<Vec<String>>` |
+| `clickhouse.rs` | HTTP(S) client (custom CA via `CH_<S>_CA_CERT`; pins `session_timezone` on every request), CdcBatch accumulator, TSV escaping, DateTime type-string timezone pinning |
+| `pg.rs` | Thin libpq wrapper: `execute(sql)` and `query(sql) → Vec<Vec<String>>`; `conninfo()` quotes every value |
 | `pgoutput.rs` | Binary pgoutput protocol parser (Relation/Insert/Update/Delete/Begin/Commit) |
 | `types.rs` | PG→CH type conversion: text mode, binary wire format, numeric. Timestamps are forwarded verbatim — ClickHouse resolves them |
 
@@ -15,7 +16,7 @@
 
 | File | Purpose |
 |------|---------|
-| `src/bin/pg2ch_diff/main.rs` | CLI (`--config`, `--plain`, `--skip-snapshot`, `--keep-snapshot`), summary output |
+| `src/bin/pg2ch_diff/main.rs` | CLI (`--config`, `--plain`, `--secrets-file`, `--skip-snapshot`, `--keep-snapshot`), summary output |
 | `src/bin/pg2ch_diff/config.rs` | Diff-specific YAML config: per-table diff levels, temp_database, decimal_tolerance |
 | `src/bin/pg2ch_diff/diff.rs` | Diff engine: snapshot PG via `postgresql()`, chunked `FULL JOIN` + `sipHash64`, rounding drilldown |
 | `src/bin/pg2ch_diff/col_types.rs` | Type-aware stringify expressions: float bit-masking, timestamp normalization, NULL handling |
@@ -28,20 +29,16 @@ One file per mirror in `mirrors/`. Example:
 mirror_name: cstat     # used for publication/slot naming: pg2ch_cstat
 store_naive_timestamps_as_timezone: UTC   # defaults to UTC
 
-source:
-  host: pg-host
-  port: 5432
+source:                # host/port/user/password come from the secrets file
+  server: pg_main        # PG_PG_MAIN_HOST, _PORT, [_SSLMODE]
+  role: replication      # PG_PG_MAIN_REPLICATION_USER, _PASSWORD
   database: mydb
-  user: replication_user
-  password: secret
   schema: cstat
 
 destination:
-  host: ch-host
-  port: 8123
+  server: ch_main        # CH_CH_MAIN_HOST, _PORT, _SECURE, [_CA_CERT]
+  role: writer           # CH_CH_MAIN_WRITER_USER, _PASSWORD
   database: mydb_mirror
-  user: default
-  password: secret
 
 settings:
   batch_size: 1000           # CDC batch size before flush
@@ -55,3 +52,8 @@ tables:
   - table_b
   # - table_c              # commented = excluded
 ```
+
+Secrets file: see README "Credentials". Literal `host`/`port`/`user`/`password`
+in a section is the deprecated transition form, warned on every run; a section
+must use exactly one of the two forms. Remove the legacy form once no deployed
+config uses it.

@@ -1,8 +1,11 @@
 //! YAML mirror configuration parsing.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use tracing::{info, warn};
+
+use crate::secrets::{key, Secrets};
 
 #[derive(Debug, Deserialize)]
 pub struct MirrorConfig {
@@ -88,25 +91,264 @@ pub fn validate_timezone(tz: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
+/// The `source:` section. Connection details come in exactly one of two forms:
+///
+/// - `server:` + `role:` — looked up in the secrets file (see `secrets.rs`).
+/// - `host:` / `port:` / `user:` / `password:` written in the YAML. **Legacy**,
+///   accepted for one transition release so a rebuilt binary keeps running
+///   configs that have not been rewritten yet; it warns on every run.
+///
+/// Both forms, or neither, is an error: a section that could silently take its
+/// password from either place is how a stale one keeps being used.
+/// Resolve with `MirrorConfig::endpoints` (or `resolve_endpoints`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceConfig {
-    pub host: String,
-    #[serde(default = "default_pg_port")]
-    pub port: u16,
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default, deserialize_with = "present_or_null")]
+    pub password: Option<String>,
     pub database: String,
-    pub user: String,
-    pub password: String,
     pub schema: String,
 }
 
-#[derive(Debug, Deserialize)]
+/// The `destination:` section. Same two forms as `SourceConfig`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DestinationConfig {
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default, deserialize_with = "present_or_null")]
+    pub password: Option<String>,
+    pub database: String,
+}
+
+/// A legacy `password:` written with nothing after it (YAML null) has always
+/// meant the empty password, so a present-but-null key is `Some("")`; only an
+/// absent key is `None`.
+fn present_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Some(Option::<String>::deserialize(d)?.unwrap_or_default()))
+}
+
+// Hand-written so a `{:?}` of the config can never print a password.
+impl std::fmt::Debug for SourceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceConfig")
+            .field("server", &self.server).field("role", &self.role)
+            .field("host", &self.host).field("port", &self.port).field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("database", &self.database).field("schema", &self.schema)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for DestinationConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DestinationConfig")
+            .field("server", &self.server).field("role", &self.role)
+            .field("host", &self.host).field("port", &self.port).field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("database", &self.database)
+            .finish()
+    }
+}
+
+/// A resolved PostgreSQL connection.
+#[derive(Clone, PartialEq)]
+pub struct PgEndpoint {
     pub host: String,
-    #[serde(default = "default_ch_port")]
     pub port: u16,
     pub database: String,
     pub user: String,
     pub password: String,
+    /// libpq `sslmode`; `None` leaves libpq's own default.
+    pub sslmode: Option<String>,
+}
+
+/// A resolved ClickHouse HTTP(S) connection.
+#[derive(Clone, PartialEq)]
+pub struct ChEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    /// HTTPS instead of HTTP.
+    pub secure: bool,
+    /// PEM file of a CA to trust in addition to the system store. Always set
+    /// when `secure` is, for an endpoint resolved from the secrets file.
+    pub ca_cert: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for PgEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgEndpoint")
+            .field("host", &self.host).field("port", &self.port)
+            .field("database", &self.database).field("user", &self.user)
+            .field("password", &"<redacted>").field("sslmode", &self.sslmode)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ChEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChEndpoint")
+            .field("host", &self.host).field("port", &self.port).field("user", &self.user)
+            .field("password", &"<redacted>").field("secure", &self.secure)
+            .field("ca_cert", &self.ca_cert)
+            .finish()
+    }
+}
+
+/// Environment variable naming the secrets file when `--secrets-file` is not given.
+pub const SECRETS_FILE_ENV: &str = "PG2CH_SECRETS_FILE";
+
+/// Where the secrets file is: the `--secrets-file` flag, else `$PG2CH_SECRETS_FILE`.
+/// No default path — `None` here is only an error if a section asks for it.
+pub fn secrets_file_path(flag: Option<&Path>) -> Option<PathBuf> {
+    flag.map(Path::to_path_buf)
+        .or_else(|| std::env::var_os(SECRETS_FILE_ENV).map(PathBuf::from))
+}
+
+/// Which of the two forms a section is written in.
+enum Form<'a> {
+    Secrets { server: &'a str, role: &'a str },
+    Literal { host: &'a str, port: Option<u16>, user: &'a str, password: &'a str },
+}
+
+fn section_form<'a>(
+    section: &str,
+    server: &'a Option<String>,
+    role: &'a Option<String>,
+    host: &'a Option<String>,
+    port: &Option<u16>,
+    user: &'a Option<String>,
+    password: &'a Option<String>,
+) -> Result<Form<'a>> {
+    let named = server.is_some() || role.is_some();
+    let literal = host.is_some() || port.is_some() || user.is_some() || password.is_some();
+    match (named, literal) {
+        (true, true) => bail!(
+            "`{section}:` has both `server:`/`role:` and literal host/port/user/password. \
+             Use exactly one form; `server:` + `role:` is the supported one."
+        ),
+        (false, false) => bail!(
+            "`{section}:` has no connection details: set `server:` and `role:` \
+             (resolved from the secrets file)."
+        ),
+        (true, false) => match (server, role) {
+            (Some(server), Some(role)) => Ok(Form::Secrets { server, role }),
+            _ => bail!("`{section}:` needs both `server:` and `role:`"),
+        },
+        (false, true) => match (host, user, password) {
+            (Some(host), Some(user), Some(password)) => {
+                Ok(Form::Literal { host, port: *port, user, password })
+            }
+            _ => bail!("`{section}:` (legacy literal form) needs `host:`, `user:` and `password:`"),
+        },
+    }
+}
+
+/// Resolve both sections to connections. The secrets file is read only if a
+/// section uses `server:` + `role:`, and then it must exist.
+pub fn resolve_endpoints(
+    source: &SourceConfig,
+    destination: &DestinationConfig,
+    secrets_file: Option<&Path>,
+) -> Result<(PgEndpoint, ChEndpoint)> {
+    let src_form = section_form(
+        "source", &source.server, &source.role,
+        &source.host, &source.port, &source.user, &source.password,
+    )?;
+    let dst_form = section_form(
+        "destination", &destination.server, &destination.role,
+        &destination.host, &destination.port, &destination.user, &destination.password,
+    )?;
+
+    let needs_secrets = matches!(src_form, Form::Secrets { .. }) || matches!(dst_form, Form::Secrets { .. });
+    let secrets = if needs_secrets {
+        let path = secrets_file.with_context(|| format!(
+            "`server:`/`role:` needs a secrets file: pass --secrets-file or set {}",
+            SECRETS_FILE_ENV
+        ))?;
+        Some(Secrets::load(path)?)
+    } else {
+        None
+    };
+
+    let pg = match src_form {
+        Form::Secrets { server, role } => {
+            let s = secrets.as_ref().expect("loaded above");
+            info!("source: server={} role={} from {}", server, role, s.path().display());
+            PgEndpoint {
+                host: s.get(&key(&["PG", server, "HOST"]))?.to_string(),
+                port: s.get_port(&key(&["PG", server, "PORT"]))?,
+                database: source.database.clone(),
+                user: s.get(&key(&["PG", server, role, "USER"]))?.to_string(),
+                password: s.get(&key(&["PG", server, role, "PASSWORD"]))?.to_string(),
+                sslmode: s.get_optional(&key(&["PG", server, "SSLMODE"])).map(str::to_string),
+            }
+        }
+        Form::Literal { host, port, user, password } => {
+            warn!("source: DEPRECATED literal host/user/password in the YAML — use `server:` + `role:`");
+            PgEndpoint {
+                host: host.to_string(),
+                port: port.unwrap_or(5432),
+                database: source.database.clone(),
+                user: user.to_string(),
+                password: password.to_string(),
+                sslmode: None,
+            }
+        }
+    };
+
+    let ch = match dst_form {
+        Form::Secrets { server, role } => {
+            let s = secrets.as_ref().expect("loaded above");
+            info!("destination: server={} role={} from {}", server, role, s.path().display());
+            let secure = s.get_bool(&key(&["CH", server, "SECURE"]))?;
+            let ca_cert = if secure {
+                Some(PathBuf::from(s.get(&key(&["CH", server, "CA_CERT"]))?))
+            } else {
+                None
+            };
+            ChEndpoint {
+                host: s.get(&key(&["CH", server, "HOST"]))?.to_string(),
+                port: s.get_port(&key(&["CH", server, "PORT"]))?,
+                user: s.get(&key(&["CH", server, role, "USER"]))?.to_string(),
+                password: s.get(&key(&["CH", server, role, "PASSWORD"]))?.to_string(),
+                secure,
+                ca_cert,
+            }
+        }
+        Form::Literal { host, port, user, password } => {
+            warn!("destination: DEPRECATED literal host/user/password in the YAML — use `server:` + `role:`");
+            ChEndpoint {
+                host: host.to_string(),
+                port: port.unwrap_or(8123),
+                user: user.to_string(),
+                password: password.to_string(),
+                secure: false,
+                ca_cert: None,
+            }
+        }
+    };
+    Ok((pg, ch))
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,8 +379,6 @@ impl Default for Settings {
 }
 
 pub fn default_naive_timestamp_timezone() -> String { "UTC".to_string() }
-fn default_pg_port() -> u16 { 5432 }
-fn default_ch_port() -> u16 { 8123 }
 fn default_batch_size() -> usize { 100_000 }
 fn default_flush_interval() -> u64 { 30 }
 fn default_parallel_loads() -> usize { 4 }
@@ -165,6 +405,11 @@ impl MirrorConfig {
         Ok(config)
     }
 
+    /// Resolve `source:` and `destination:` to connections.
+    pub fn endpoints(&self, secrets_file: Option<&Path>) -> Result<(PgEndpoint, ChEndpoint)> {
+        resolve_endpoints(&self.source, &self.destination, secrets_file)
+    }
+
     /// Publication name: pg2ch_{mirror_name}
     pub fn publication_name(&self) -> String {
         format!("pg2ch_{}", self.mirror_name)
@@ -178,5 +423,209 @@ impl MirrorConfig {
     /// ClickHouse table name for a given source table: {database}.{table}
     pub fn ch_table_name(&self, table: &str) -> String {
         format!("{}.{}", self.destination.database, table)
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+    use std::io::Write;
+
+    const SECRETS: &str = "\
+PG_PROVIDERS_HOST=pg.example
+PG_PROVIDERS_PORT=5433
+PG_PROVIDERS_SSLMODE=require
+PG_PROVIDERS_CLICKHOUSE_USER=pguser
+PG_PROVIDERS_CLICKHOUSE_PASSWORD=pg pass'\\
+CH_MAIN_HOST=ch.example
+CH_MAIN_PORT=8443
+CH_MAIN_SECURE=true
+CH_MAIN_CA_CERT=/etc/ca.pem
+CH_MAIN_WRITER_USER=chuser
+CH_MAIN_WRITER_PASSWORD=chpass
+CH_PLAIN_HOST=ch2
+CH_PLAIN_PORT=8123
+CH_PLAIN_SECURE=false
+CH_PLAIN_WRITER_USER=u
+CH_PLAIN_WRITER_PASSWORD=p
+CH_NOCA_HOST=ch3
+CH_NOCA_PORT=8443
+CH_NOCA_SECURE=true
+CH_NOCA_WRITER_USER=u
+CH_NOCA_WRITER_PASSWORD=p
+";
+
+    fn secrets_file(text: &str) -> tempfile_path::TempPath {
+        tempfile_path::write(text)
+    }
+
+    // Minimal temp file without a new dependency.
+    mod tempfile_path {
+        use super::*;
+        pub struct TempPath(pub PathBuf);
+        impl Drop for TempPath {
+            fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+        }
+        pub fn write(text: &str) -> TempPath {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "pg2ch_secrets_test_{}_{}.env",
+                std::process::id(),
+                N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            ));
+            std::fs::File::create(&p).unwrap().write_all(text.as_bytes()).unwrap();
+            TempPath(p)
+        }
+    }
+
+    fn sections(yaml: &str) -> (SourceConfig, DestinationConfig) {
+        #[derive(Deserialize)]
+        struct Both { source: SourceConfig, destination: DestinationConfig }
+        let b: Both = serde_yaml::from_str(yaml).unwrap();
+        (b.source, b.destination)
+    }
+
+    fn resolve(yaml: &str, secrets: Option<&Path>) -> Result<(PgEndpoint, ChEndpoint)> {
+        let (s, d) = sections(yaml);
+        resolve_endpoints(&s, &d, secrets)
+    }
+
+    #[test]
+    fn server_role_resolves_every_field() {
+        let f = secrets_file(SECRETS);
+        let (pg, ch) = resolve(
+            "source: { server: providers, role: clickhouse, database: db, schema: s }\n\
+             destination: { server: main, role: writer, database: chdb }",
+            Some(&f.0),
+        ).unwrap();
+        assert!(pg == PgEndpoint {
+            host: "pg.example".into(), port: 5433, database: "db".into(),
+            user: "pguser".into(), password: "pg pass'\\".into(), sslmode: Some("require".into()),
+        });
+        assert!(ch == ChEndpoint {
+            host: "ch.example".into(), port: 8443, user: "chuser".into(), password: "chpass".into(),
+            secure: true, ca_cert: Some(PathBuf::from("/etc/ca.pem")),
+        });
+    }
+
+    #[test]
+    fn insecure_ch_needs_no_ca() {
+        let f = secrets_file(SECRETS);
+        let (_, ch) = resolve(
+            "source: { server: providers, role: clickhouse, database: db, schema: s }\n\
+             destination: { server: plain, role: writer, database: chdb }",
+            Some(&f.0),
+        ).unwrap();
+        assert!(!ch.secure && ch.ca_cert.is_none());
+    }
+
+    #[test]
+    fn secure_without_ca_names_the_key() {
+        let f = secrets_file(SECRETS);
+        let e = resolve(
+            "source: { server: providers, role: clickhouse, database: db, schema: s }\n\
+             destination: { server: noca, role: writer, database: chdb }",
+            Some(&f.0),
+        ).err().unwrap().to_string();
+        assert!(e.starts_with("CH_NOCA_CA_CERT is not set in"), "{}", e);
+    }
+
+    #[test]
+    fn missing_role_key_names_the_key() {
+        let f = secrets_file(SECRETS);
+        let e = resolve(
+            "source: { server: providers, role: adm, database: db, schema: s }\n\
+             destination: { server: main, role: writer, database: chdb }",
+            Some(&f.0),
+        ).err().unwrap().to_string();
+        assert!(e.starts_with("PG_PROVIDERS_ADM_USER is not set in"), "{}", e);
+    }
+
+    #[test]
+    fn server_role_without_secrets_file_is_an_error() {
+        let e = resolve(
+            "source: { server: providers, role: clickhouse, database: db, schema: s }\n\
+             destination: { server: main, role: writer, database: chdb }",
+            None,
+        ).err().unwrap().to_string();
+        assert!(e.contains("--secrets-file") && e.contains(SECRETS_FILE_ENV), "{}", e);
+    }
+
+    #[test]
+    fn legacy_form_still_resolves_without_a_secrets_file() {
+        let (pg, ch) = resolve(
+            "source: { host: pg, user: u, password: p, database: db, schema: s }\n\
+             destination: { host: ch, port: 9000, user: u, password: p, database: chdb }",
+            None,
+        ).unwrap();
+        assert_eq!((pg.port, pg.sslmode.as_deref()), (5432, None));
+        assert_eq!((ch.port, ch.secure), (9000, false));
+    }
+
+    #[test]
+    fn legacy_empty_password_is_the_empty_string() {
+        // How tests/*.sh write it when TEST_CH_PASSWORD is "".
+        let (_, ch) = resolve(
+            "source: { host: pg, user: u, password: p, database: db, schema: s }\n\
+             destination:\n  host: ch\n  user: default\n  password: \n  database: chdb\n",
+            None,
+        ).unwrap();
+        assert_eq!(ch.password, "");
+    }
+
+    #[test]
+    fn both_forms_is_an_error() {
+        let e = resolve(
+            "source: { server: providers, role: clickhouse, host: pg, database: db, schema: s }\n\
+             destination: { host: ch, user: u, password: p, database: chdb }",
+            None,
+        ).err().unwrap().to_string();
+        assert!(e.contains("`source:` has both"), "{}", e);
+    }
+
+    #[test]
+    fn neither_form_is_an_error() {
+        let e = resolve(
+            "source: { host: pg, user: u, password: p, database: db, schema: s }\n\
+             destination: { database: chdb }",
+            None,
+        ).err().unwrap().to_string();
+        assert!(e.contains("`destination:` has no connection details"), "{}", e);
+    }
+
+    #[test]
+    fn half_a_form_is_an_error() {
+        let e = resolve(
+            "source: { server: providers, database: db, schema: s }\n\
+             destination: { host: ch, user: u, password: p, database: chdb }",
+            None,
+        ).err().unwrap().to_string();
+        assert!(e.contains("needs both `server:` and `role:`"), "{}", e);
+        let e = resolve(
+            "source: { host: pg, password: p, database: db, schema: s }\n\
+             destination: { host: ch, user: u, password: p, database: chdb }",
+            None,
+        ).err().unwrap().to_string();
+        assert!(e.contains("needs `host:`, `user:` and `password:`"), "{}", e);
+    }
+
+    #[test]
+    fn unknown_key_is_rejected() {
+        #[derive(Deserialize, Debug)]
+        #[allow(dead_code)]
+        struct Both { source: SourceConfig }
+        assert!(serde_yaml::from_str::<Both>("source: { sever: x, role: r, database: d, schema: s }").is_err());
+    }
+
+    #[test]
+    fn debug_never_prints_a_password() {
+        let (s, d) = sections(
+            "source: { host: pg, user: u, password: SECRETXYZ, database: db, schema: s }\n\
+             destination: { host: ch, user: u, password: SECRETXYZ, database: chdb }",
+        );
+        let (pg, ch) = resolve_endpoints(&s, &d, None).unwrap();
+        for out in [format!("{:?}", s), format!("{:?}", d), format!("{:?}", pg), format!("{:?}", ch)] {
+            assert!(!out.contains("SECRETXYZ"), "{}", out);
+        }
     }
 }

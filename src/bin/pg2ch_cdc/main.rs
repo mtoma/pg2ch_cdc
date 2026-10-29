@@ -7,11 +7,11 @@
 mod cdc;
 mod orchestrator;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
 
-use pg2ch_cdc::config::MirrorConfig;
+use pg2ch_cdc::config::{self, MirrorConfig};
 use orchestrator::run_mirror;
 
 #[derive(Parser)]
@@ -24,6 +24,11 @@ struct Cli {
     /// Plain output (no timestamp/level prefix). Use when running under Airflow.
     #[arg(long)]
     plain: bool,
+
+    /// Secrets file that `server:` + `role:` in the config are resolved from.
+    /// Defaults to $PG2CH_SECRETS_FILE; there is no built-in path.
+    #[arg(long)]
+    secrets_file: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
@@ -49,5 +54,8 @@ fn main() -> Result<()> {
     }
 
     let config = MirrorConfig::load(&cli.config)?;
-    run_mirror(&config)
+    let secrets_file = config::secrets_file_path(cli.secrets_file.as_deref());
+    let (pg, ch) = config.endpoints(secrets_file.as_deref())
+        .with_context(|| format!("In config file: {}", cli.config.display()))?;
+    run_mirror(&config, &pg, &ch)
 }

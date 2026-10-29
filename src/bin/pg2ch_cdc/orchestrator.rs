@@ -21,20 +21,18 @@ use crate::cdc::{CdcConfig, drain_cdc};
 use pg2ch_cdc::clickhouse::{strip_datetime_timezone, 
     datetime_timezone, has_datetime, pin_datetime_timezone, ChClient,
 };
-use pg2ch_cdc::config::MirrorConfig;
+use pg2ch_cdc::clickhouse::postgresql_args;
+use pg2ch_cdc::config::{ChEndpoint, MirrorConfig, PgEndpoint};
 use pg2ch_cdc::pg::PgClient;
 use pg2ch_cdc::typemap::{ch_type_for, PgColumn};
 
-pub fn run_mirror(config: &MirrorConfig) -> Result<()> {
+pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint) -> Result<()> {
     let src = &config.source;
     let dst = &config.destination;
 
     // ── Connect ─────────────────────────────────────────────────────────
-    let pg = PgClient::connect(&src.host, src.port, &src.database, &src.user, &src.password)?;
-    let ch = ChClient::new(
-        &dst.host, dst.port, &dst.user, &dst.password,
-        config.settings.ch_timeout_secs, &config.store_naive_timestamps_as_timezone,
-    );
+    let pg = PgClient::connect(pg_ep)?;
+    let ch = ChClient::new(ch_ep, config.settings.ch_timeout_secs, &config.store_naive_timestamps_as_timezone)?;
 
     // ── Validate the configured timezone against ClickHouse ─────────────
     validate_timezone_in_ch(&ch, &config.store_naive_timestamps_as_timezone, config.timezone_allow_dst)?;
@@ -530,22 +528,16 @@ pub fn run_mirror(config: &MirrorConfig) -> Result<()> {
         for worker_id in 0..parallel {
             let queue = Arc::clone(&queue);
             let errors = Arc::clone(&errors);
-            let src_host = src.host.clone();
-            let src_port = src.port;
-            let src_database = src.database.clone();
-            let src_user = src.user.clone();
-            let src_password = src.password.clone();
+            let pg_ep = pg_ep.clone();
+            let ch_ep = ch_ep.clone();
             let src_schema = src.schema.clone();
-            let dst_host = dst.host.clone();
-            let dst_port = dst.port;
-            let dst_user = dst.user.clone();
-            let dst_password = dst.password.clone();
             let dst_timezone = config.store_naive_timestamps_as_timezone.clone();
             let ch_timeout = config.settings.ch_timeout_secs;
 
             handles.push(std::thread::spawn(move || {
-                let ch = ChClient::new(&dst_host, dst_port, &dst_user, &dst_password, ch_timeout, &dst_timezone);
-                let worker_pg = PgClient::connect(&src_host, src_port, &src_database, &src_user, &src_password)
+                let ch = ChClient::new(&ch_ep, ch_timeout, &dst_timezone)
+                    .expect("Worker CH client failed");
+                let worker_pg = PgClient::connect(&pg_ep)
                     .expect("Worker PG connect failed");
                 loop {
                     let item = {
@@ -685,10 +677,10 @@ pub fn run_mirror(config: &MirrorConfig) -> Result<()> {
                     // two can never disagree.
                     let proxy = format!("{}.`__pg2ch_src_{}`", ch_db, ch_tbl);
                     let create_proxy = format!(
-                        "CREATE TABLE {} ({}) ENGINE = PostgreSQL('{}:{}', '{}', '{}', '{}', '{}', '{}')",
+                        "CREATE TABLE {} ({}) ENGINE = PostgreSQL({})",
                         proxy,
                         proxy_defs.join(", "),
-                        src_host, src_port, src_database, table, src_user, src_password, src_schema
+                        postgresql_args(&pg_ep, &table, &src_schema)
                     );
                     let insert = format!(
                         "INSERT INTO {} ({}, _pg2ch_rel_id, _pg2ch_synced_at, _pg2ch_is_deleted, _pg2ch_version) \
@@ -714,7 +706,8 @@ pub fn run_mirror(config: &MirrorConfig) -> Result<()> {
                     let stop_monitor = Arc::new(AtomicBool::new(false));
                     let monitor_handle = if pg_rows_est > 1_000_000 {
                         let stop = Arc::clone(&stop_monitor);
-                        let mon_ch = ChClient::new(&dst_host, dst_port, &dst_user, &dst_password, 30, &dst_timezone);
+                        let mon_ch = ChClient::new(&ch_ep, 30, &dst_timezone)
+                            .expect("Monitor CH client failed");
                         let mon_ch_table = ch_table.clone();
                         let mon_table = table.clone();
                         let mon_wid = worker_id;
@@ -867,15 +860,8 @@ pub fn run_mirror(config: &MirrorConfig) -> Result<()> {
         .collect();
     let cfg = CdcConfig {
         timezone: config.store_naive_timestamps_as_timezone.clone(),
-        pg_host: src.host.clone(),
-        pg_port: src.port,
-        pg_user: src.user.clone(),
-        pg_password: src.password.clone(),
-        pg_database: src.database.clone(),
-        ch_host: dst.host.clone(),
-        ch_port: dst.port,
-        ch_user: dst.user.clone(),
-        ch_password: dst.password.clone(),
+        pg: pg_ep.clone(),
+        ch: ch_ep.clone(),
         slot: slot_name,
         publication: pub_name,
         tables: cdc_tables,
