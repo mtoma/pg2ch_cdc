@@ -12,9 +12,11 @@ use crate::config::{ChEndpoint, PgEndpoint};
 
 pub struct ChClient {
     http: reqwest::blocking::Client,
-    /// Extra CA to trust for HTTPS (an internal CA is not in the system store).
-    /// Kept so one-shot clients (`query_with_timeout`) trust it too.
-    ca_cert: Option<reqwest::Certificate>,
+    /// Extra CAs to trust for HTTPS (an internal CA is not in the system store).
+    /// Every certificate in the PEM file, so a rollover bundle holding the old
+    /// and the new CA trusts both. Kept so one-shot clients
+    /// (`query_with_timeout`) trust them too.
+    ca_certs: Vec<reqwest::Certificate>,
     base_url: String,
     user: String,
     password: String,
@@ -28,19 +30,14 @@ pub struct ChClient {
 
 impl ChClient {
     pub fn new(ep: &ChEndpoint, timeout_secs: u64, timezone: &str) -> Result<Self> {
-        let ca_cert = match &ep.ca_cert {
-            Some(path) => {
-                let pem = std::fs::read(path)
-                    .with_context(|| format!("Failed to read ClickHouse CA certificate: {}", path.display()))?;
-                Some(reqwest::Certificate::from_pem(&pem)
-                    .with_context(|| format!("Not a PEM certificate: {}", path.display()))?)
-            }
-            None => None,
+        let ca_certs = match &ep.ca_cert {
+            Some(path) => load_ca_bundle(path)?,
+            None => Vec::new(),
         };
         Ok(Self {
-            http: build_http(timeout_secs, ca_cert.as_ref())?,
-            ca_cert,
-            base_url: base_url(ep),
+            http: build_http(timeout_secs, &ca_certs)?,
+            ca_certs,
+            base_url: ep.base_url(),
             user: ep.user.clone(),
             password: ep.password.clone(),
             settings: format!(
@@ -78,7 +75,7 @@ impl ChClient {
     /// can exceed the configured `ch_timeout_secs`.
     pub fn query_with_timeout(&self, sql: &str, timeout_secs: u64) -> Result<String> {
         let sql_preview: String = sql.chars().take(200).collect();
-        let client = build_http(timeout_secs, self.ca_cert.as_ref())?;
+        let client = build_http(timeout_secs, &self.ca_certs)?;
         let resp = client
             .post(self.url())
             .basic_auth(&self.user, Some(&self.password))
@@ -127,16 +124,25 @@ impl ChClient {
     }
 }
 
-/// `http://host:port`, or `https://` for a secure endpoint.
-fn base_url(ep: &ChEndpoint) -> String {
-    let scheme = if ep.secure { "https" } else { "http" };
-    format!("{}://{}:{}", scheme, ep.host, ep.port)
+/// Every certificate in a PEM file. `Certificate::from_pem` would keep only
+/// the first, so during a CA rollover (old + new in one bundle) the client
+/// would trust one of the two and fail against the other. A file with no
+/// certificate at all is an error, not an empty trust list.
+fn load_ca_bundle(path: &std::path::Path) -> Result<Vec<reqwest::Certificate>> {
+    let pem = std::fs::read(path)
+        .with_context(|| format!("Failed to read ClickHouse CA certificate: {}", path.display()))?;
+    let certs = reqwest::Certificate::from_pem_bundle(&pem)
+        .with_context(|| format!("Not a PEM certificate bundle: {}", path.display()))?;
+    if certs.is_empty() {
+        bail!("No PEM certificate found in {}", path.display());
+    }
+    Ok(certs)
 }
 
-fn build_http(timeout_secs: u64, ca_cert: Option<&reqwest::Certificate>) -> Result<reqwest::blocking::Client> {
+fn build_http(timeout_secs: u64, ca_certs: &[reqwest::Certificate]) -> Result<reqwest::blocking::Client> {
     let mut builder = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs));
-    if let Some(cert) = ca_cert {
+    for cert in ca_certs {
         builder = builder.add_root_certificate(cert.clone());
     }
     builder.build().context("Failed to build HTTP client")
@@ -552,16 +558,24 @@ mod tests {
 
     #[test]
     fn scheme_follows_secure() {
-        assert_eq!(base_url(&ch_ep(false, None)), "http://ch.example:8443");
-        assert_eq!(base_url(&ch_ep(true, None)), "https://ch.example:8443");
+        assert_eq!(ch_ep(false, None).base_url(), "http://ch.example:8443");
+        assert_eq!(ch_ep(true, None).base_url(), "https://ch.example:8443");
     }
 
     #[test]
     fn loads_a_pem_ca() {
         let pem = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test_ca.pem");
         let ch = ChClient::new(&ch_ep(true, Some(pem)), 5, "UTC").unwrap();
-        assert!(ch.ca_cert.is_some());
+        assert_eq!(ch.ca_certs.len(), 1);
         assert!(ch.url().starts_with("https://ch.example:8443/?"));
+    }
+
+    #[test]
+    fn trusts_every_ca_in_a_bundle() {
+        // Old + new CA in one file, as during a rollover.
+        let pem = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test_ca_bundle.pem");
+        let ch = ChClient::new(&ch_ep(true, Some(pem)), 5, "UTC").unwrap();
+        assert_eq!(ch.ca_certs.len(), 2);
     }
 
     #[test]

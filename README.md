@@ -94,7 +94,9 @@ without anyone noticing. Rotating a password, moving to HTTPS or switching to
 another server is then an edit of this one file.
 
 `CH_<S>_CA_CERT` is trusted in addition to the system store, for a
-certificate signed by a private CA. `PG_<S>_SSLMODE` applies to pg2ch_cdc's
+certificate signed by a private CA. Every certificate in the file is trusted,
+so during a CA rollover it can hold the old and the new CA together. Each run
+logs the endpoint it uses (`destination: https://host:port (trusting CA …)`). `PG_<S>_SSLMODE` applies to pg2ch_cdc's
 own connections. ClickHouse's `postgresql()` connections, used by initial
 loads and diff snapshots, do not take it from there.
 

@@ -195,6 +195,14 @@ pub struct ChEndpoint {
     pub ca_cert: Option<PathBuf>,
 }
 
+impl ChEndpoint {
+    /// `http://host:port`, or `https://` for a secure endpoint.
+    pub fn base_url(&self) -> String {
+        let scheme = if self.secure { "https" } else { "http" };
+        format!("{}://{}:{}", scheme, self.host, self.port)
+    }
+}
+
 impl std::fmt::Debug for PgEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PgEndpoint")
@@ -348,6 +356,12 @@ pub fn resolve_endpoints(
             }
         }
     };
+    // The endpoint actually used, so a log proves which listener a run talked
+    // to rather than leaving it to be inferred from the secrets file.
+    match &ch.ca_cert {
+        Some(ca) => info!("destination: {} (trusting CA {})", ch.base_url(), ca.display()),
+        None => info!("destination: {}", ch.base_url()),
+    }
     Ok((pg, ch))
 }
 
