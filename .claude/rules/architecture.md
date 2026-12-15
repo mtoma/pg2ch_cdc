@@ -23,6 +23,12 @@ Engine is always `ReplacingMergeTree(_pg2ch_version, _pg2ch_is_deleted)` with `O
 
 To query with correct deduplication: `SELECT ... FROM table FINAL WHERE _pg2ch_is_deleted = 0`.
 
+Tables with `emit_lsn: true` also get `_pg2ch_lsn` and `_pg2ch_change_lsn`
+(UInt64, DEFAULT 0): the source position of each row, for consumers that need
+source order rather than apply order. Every mirror database also gets
+`_pg2ch_journal`. Both are described in the README ("Source position columns",
+"Lifecycle journal"); `_pg2ch_version` is unchanged by either.
+
 ## Type mapping
 
 CH types are determined by ClickHouse's own `postgresql()` table function via `DESCRIBE TABLE postgresql(...)`. This ensures the mapping is always consistent with what CH would produce natively. Nullable PG columns become `Nullable()` in CH. PK columns are never Nullable.

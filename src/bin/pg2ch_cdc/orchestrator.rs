@@ -11,7 +11,7 @@
 //!   - Nothing to do             → idle
 
 use anyhow::{bail, Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,8 +21,9 @@ use crate::cdc::{CdcConfig, drain_cdc};
 use pg2ch_cdc::clickhouse::{strip_datetime_timezone, 
     datetime_timezone, has_datetime, pin_datetime_timezone, ChClient,
 };
-use pg2ch_cdc::clickhouse::postgresql_args;
+use pg2ch_cdc::clickhouse::{postgresql_args, LSN_COLUMNS};
 use pg2ch_cdc::config::{ChEndpoint, MirrorConfig, PgEndpoint};
+use pg2ch_cdc::journal::{Entry, Event, Journal};
 use pg2ch_cdc::pg::PgClient;
 use pg2ch_cdc::typemap::{ch_type_for, PgColumn};
 
@@ -46,6 +47,10 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
     // ── Ensure destination database exists ───────────────────────────────
     ch.query(&format!("CREATE DATABASE IF NOT EXISTS {}", dst.database))?;
 
+    // ── Lifecycle journal (see journal.rs) ───────────────────────────────
+    let journal = Journal::new(&dst.database, &config.mirror_name);
+    journal.ensure(&ch)?;
+
     // ── Validate replica identity keys ──────────────────────────────────
     // Priority for identity-column selection:
     //   1. PRIMARY KEY if present
@@ -56,7 +61,7 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
     // columns in WAL OLD images (bail with a fix-it ALTER otherwise).
     info!("Validating replica identity keys...");
     let mut table_pks: Vec<(String, Vec<String>)> = Vec::new();
-    for table in &config.tables {
+    for table in config.table_names() {
         let rows = pg.query(&format!(
             "WITH pick AS ( \
                SELECT i.indrelid, i.indkey, i.indisprimary, \
@@ -132,7 +137,7 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
             );
         }
 
-        table_pks.push((table.clone(), pk_cols));
+        table_pks.push((table.to_string(), pk_cols));
     }
 
     // ── Publication ─────────────────────────────────────────────────────
@@ -142,7 +147,7 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
         "SELECT 1 FROM pg_publication WHERE pubname = '{}'", pub_name
     ))?;
     if pub_exists.is_empty() {
-        let table_list: Vec<String> = config.tables.iter()
+        let table_list: Vec<String> = config.table_names()
             .map(|t| format!("{}.{}", src.schema, t))
             .collect();
         pg.execute(&format!(
@@ -159,11 +164,11 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
         let existing_set: std::collections::HashSet<String> =
             existing.into_iter().map(|r| r[0].clone()).collect();
         let mut missing: Vec<String> = Vec::new();
-        for table in &config.tables {
+        for table in config.table_names() {
             let fqn = format!("{}.{}", src.schema, table);
             if !existing_set.contains(&fqn) {
                 missing.push(fqn);
-                readded_tables.insert(table.clone());
+                readded_tables.insert(table.to_string());
             }
         }
         if !missing.is_empty() {
@@ -195,6 +200,13 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
         );
     }
 
+    // Before anything in ClickHouse is truncated, dropped or loaded. A
+    // run_start with no run_end is a run that failed or was killed.
+    journal.record(&ch, Event::RunStart, Entry {
+        lsn: slot_confirmed_lsn(&pg, &slot_name)?,
+        ..Default::default()
+    })?;
+
     // ── Snapshot LSN BEFORE initial loads ────────────────────────────────
     // This ensures CDC will replay any changes that happen during loading.
     // ReplacingMergeTree deduplication makes replaying already-loaded rows harmless.
@@ -214,7 +226,6 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
     struct TableInfo {
         table: String,
         pk_cols: Vec<String>,
-        pg_oid: u32,
         pg_rows_est: i64,
         ch_table_exists: bool,
         ch_has_rows: bool,
@@ -228,11 +239,6 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
     for (table, pk_cols) in &table_pks {
         let ch_table = config.ch_table_name(table);
 
-        // Query PG OID for this table
-        let oid_rows = pg.query(&format!(
-            "SELECT '{}.{}'::regclass::oid", src.schema, table
-        ))?;
-        let pg_oid: u32 = oid_rows[0][0].parse().unwrap_or(0);
 
         let ch_exists = ch.query(&format!(
             "EXISTS TABLE {} FORMAT TabSeparated", ch_table
@@ -342,7 +348,6 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
         table_infos.push(TableInfo {
             table: table.clone(),
             pk_cols: pk_cols.clone(),
-            pg_oid,
             pg_rows_est: pg_rows,
             ch_table_exists,
             ch_has_rows,
@@ -360,6 +365,7 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
     info!("{}", "─".repeat(80));
 
     let mut tables_to_load: Vec<&TableInfo> = Vec::new();
+    let mut load_reasons: HashMap<String, &'static str> = HashMap::new();
 
     for ti in &table_infos {
         let (action, ch_display) = if ti.reload_reason != ReloadReason::None {
@@ -389,6 +395,16 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
 
         if ti.reload_reason != ReloadReason::None || !ti.ch_table_exists || (!ti.ch_has_rows && ti.pg_rows_est > 0) {
             tables_to_load.push(ti);
+            // Why this table is (re)loaded, as the journal reports it. Keyed on
+            // membership of tables_to_load, not on ReloadReason: a missing or
+            // empty CH table is loaded too and has no enum value.
+            load_reasons.insert(ti.table.clone(), match ti.reload_reason {
+                ReloadReason::IncompleteLoad => "IncompleteLoad",
+                ReloadReason::ReAdded => "ReAdded",
+                ReloadReason::SchemaDrift => "SchemaDrift",
+                ReloadReason::None if !ti.ch_table_exists => "CREATE + LOAD",
+                ReloadReason::None => "LOAD",
+            });
         }
     }
     info!("{}", "─".repeat(80));
@@ -473,10 +489,24 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
             );
             warn!("  CH had ({} cols): {:?}", ch_schema.len(), ch_schema);
             warn!("  PG now ({} cols): {:?}", pg_schema.len(), pg_schema);
+            // A name-level drift was already detected above; otherwise only
+            // the types moved, and that is why this table is reloaded.
+            let drift = if ti.reload_reason == ReloadReason::SchemaDrift {
+                "name drift"
+            } else {
+                load_reasons.insert(ti.table.clone(), "type drift");
+                "type drift"
+            };
+            journal.record(&ch, Event::TableRecreated, Entry {
+                table: &ti.table, reason: drift, ..Default::default()
+            })?;
             ch.query(&format!("DROP TABLE {} SYNC", ch_table))?;
             create_ch_table(&ch, &pg, config, &ti.table, &ch_table, &ti.pk_cols)?;
         } else if ti.reload_reason != ReloadReason::None {
             warn!("Truncating {} (reload scheduled)", ch_table);
+            journal.record(&ch, Event::Truncate, Entry {
+                table: &ti.table, reason: "reload", ..Default::default()
+            })?;
             ch.query(&format!("TRUNCATE TABLE {}", ch_table))?;
         }
     }
@@ -501,6 +531,33 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
         }
     }
 
+    // ── Source position columns for tables with emit_lsn ────────────────
+    // Every table exists by now (missing ones were created above). Adding the
+    // columns is metadata-only: no rewrite, no reload. Rows written before
+    // keep 0 = "position unknown". Turning emit_lsn off leaves the columns in
+    // place, unfilled — dropping them would break whatever reads them.
+    for ti in &table_infos {
+        if !config.emits_lsn(&ti.table) {
+            continue;
+        }
+        let ch_table = config.ch_table_name(&ti.table);
+        let (ch_db, ch_tbl) = ch_table.split_once('.').unwrap_or(("default", &ch_table));
+        let present = ch.query(&format!(
+            "SELECT count() FROM system.columns \
+             WHERE database='{}' AND table='{}' AND name IN ('{}', '{}') \
+             FORMAT TabSeparated",
+            ch_db, ch_tbl, LSN_COLUMNS[0], LSN_COLUMNS[1]
+        ))?.trim().to_string();
+        if present != "2" {
+            ch.query(&format!(
+                "ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} UInt64 DEFAULT 0, \
+                 ADD COLUMN IF NOT EXISTS {} UInt64 DEFAULT 0",
+                ch_table, LSN_COLUMNS[0], LSN_COLUMNS[1]
+            ))?;
+            info!("Added source position columns to {} (emit_lsn)", ch_table);
+        }
+    }
+
     // ── Initial loads (parallel with progress monitoring) ────────────────
     if !tables_to_load.is_empty() {
         let parallel = config.settings.parallel_loads.max(1);
@@ -509,14 +566,16 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
             tables_to_load.len(), parallel
         );
 
-        // Queue includes pg_rows_est for progress monitoring, pg_oid for
-        // _pg2ch_rel_id, and the table's own timezone for the load.
-        type LoadItem = (String, String, String, String, i64, u32, Option<String>);
+        // Queue includes pg_rows_est for progress monitoring, the table's own
+        // timezone for the load, and what the journal needs: why it is loaded,
+        // and whether its rows carry a source position.
+        type LoadItem = (String, String, String, String, i64, Option<String>, &'static str, bool);
         let load_items: Vec<LoadItem> = tables_to_load.iter()
             .map(|ti| {
                 let ch_table = config.ch_table_name(&ti.table);
                 let (ch_db, ch_tbl) = ch_table.split_once('.').unwrap_or(("default", &ch_table));
-                (ti.table.clone(), ch_table.clone(), ch_db.to_string(), ch_tbl.to_string(), ti.pg_rows_est, ti.pg_oid, ti.timezone.clone())
+                (ti.table.clone(), ch_table.clone(), ch_db.to_string(), ch_tbl.to_string(), ti.pg_rows_est,
+                 ti.timezone.clone(), load_reasons[&ti.table], config.emits_lsn(&ti.table))
             })
             .collect();
 
@@ -533,6 +592,7 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
             let src_schema = src.schema.clone();
             let dst_timezone = config.store_naive_timestamps_as_timezone.clone();
             let ch_timeout = config.settings.ch_timeout_secs;
+            let journal = journal.clone();
 
             handles.push(std::thread::spawn(move || {
                 let ch = ChClient::new(&ch_ep, ch_timeout, &dst_timezone)
@@ -544,7 +604,7 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
                         let mut q = queue.lock().unwrap();
                         q.pop_front()
                     };
-                    let (table, ch_table, ch_db, ch_tbl, pg_rows_est, _, table_tz) = match item {
+                    let (table, ch_table, ch_db, ch_tbl, pg_rows_est, table_tz, load_reason, emit_lsn) = match item {
                         Some(item) => item,
                         None => break,
                     };
@@ -682,16 +742,49 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
                         proxy_defs.join(", "),
                         postgresql_args(&pg_ep, &table, &src_schema)
                     );
+                    // The reload bound: a WAL position taken before ClickHouse opens
+                    // its PostgreSQL snapshot, so every transaction committed below
+                    // it is in the loaded rows. Downstream, CDC rows with a lower
+                    // commit LSN — replayed after this load in the same run — are
+                    // then known to be already contained in it. The FLUSH position,
+                    // the lower of the two: a bound that is too low only costs a few
+                    // duplicate rows downstream; one that is too high would make a
+                    // consumer drop a change the snapshot did not see.
+                    let bound: u64 = match worker_pg
+                        .query("SELECT (pg_current_wal_flush_lsn() - '0/0'::pg_lsn)::numeric::text")
+                        .and_then(|r| r[0][0].parse::<u64>().context("unparseable WAL position"))
+                    {
+                        Ok(b) => b,
+                        Err(e) => {
+                            error!("[W{}] Failed to take the reload bound for {}: {:#}", worker_id, table, e);
+                            errors.lock().unwrap().push(format!("{}: {:#}", table, e));
+                            continue;
+                        }
+                    };
+                    let lsn_cols = if emit_lsn {
+                        (format!(", {}, {}", LSN_COLUMNS[0], LSN_COLUMNS[1]), format!(", {}, {}", bound, bound))
+                    } else {
+                        (String::new(), String::new())
+                    };
                     let insert = format!(
-                        "INSERT INTO {} ({}, _pg2ch_rel_id, _pg2ch_synced_at, _pg2ch_is_deleted, _pg2ch_version) \
-                         SELECT *, {}, now64(), 0, 0 FROM {} \
+                        "INSERT INTO {} ({}, _pg2ch_rel_id, _pg2ch_synced_at, _pg2ch_is_deleted, _pg2ch_version{}) \
+                         SELECT *, {}, now64(), 0, 0{} FROM {} \
                          SETTINGS session_timezone = '{}'",
                         ch_table,
                         columns.join(", "),
+                        lsn_cols.0,
                         pg_oid,
+                        lsn_cols.1,
                         proxy,
                         table_tz
                     );
+                    if let Err(e) = journal.record(&ch, Event::ReloadBegin, Entry {
+                        table: &table, reason: load_reason, lsn: bound, change_lsn: bound, rows: 0,
+                    }) {
+                        error!("[W{}] {:#}", worker_id, e);
+                        errors.lock().unwrap().push(format!("{}: {:#}", table, e));
+                        continue;
+                    }
                     // A proxy left over from a killed run would make CREATE fail.
                     let _ = ch.query(&format!("DROP TABLE IF EXISTS {} SYNC", proxy));
                     if let Err(e) = ch.query(&create_proxy) {
@@ -831,11 +924,26 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
                         continue;
                     }
 
-                    match ch.query(&format!(
+                    // reload_end carries the row count, so the count must succeed: a
+                    // reload_end without it would claim a completion it cannot
+                    // describe. On failure the journal keeps an unmatched
+                    // reload_begin, which is what an unconfirmed load is.
+                    let loaded = ch.query(&format!(
                         "SELECT count() FROM {} SETTINGS final = 0 FORMAT TabSeparated", ch_table
-                    )) {
-                        Ok(loaded) => info!("[W{}] Loaded {} rows into {}", worker_id, loaded.trim(), ch_table),
-                        Err(_) => info!("[W{}] Loaded {} (count unavailable)", worker_id, ch_table),
+                    ))
+                    .and_then(|c| c.trim().parse::<u64>().context("unparseable count()"))
+                    .and_then(|rows| {
+                        journal.record(&ch, Event::ReloadEnd, Entry {
+                            table: &table, reason: load_reason, lsn: bound, change_lsn: bound, rows,
+                        })?;
+                        Ok(rows)
+                    });
+                    match loaded {
+                        Ok(rows) => info!("[W{}] Loaded {} rows into {}", worker_id, rows, ch_table),
+                        Err(e) => {
+                            error!("[W{}] Loaded {} but could not record its completion: {:#}", worker_id, ch_table, e);
+                            errors.lock().unwrap().push(format!("{}: {:#}", table, e));
+                        }
                     }
                 }
             }));
@@ -855,16 +963,18 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
     // Uses the LSN snapshotted BEFORE initial loads, so CDC replays any
     // changes made during loading. ReplacingMergeTree deduplicates harmlessly.
     info!("Applying pending WAL changes...");
-    let cdc_tables: Vec<(String, String)> = config.tables.iter()
-        .map(|t| (t.clone(), config.ch_table_name(t)))
+    let cdc_tables: Vec<(String, String)> = config.table_names()
+        .map(|t| (t.to_string(), config.ch_table_name(t)))
         .collect();
     let cfg = CdcConfig {
         timezone: config.store_naive_timestamps_as_timezone.clone(),
         pg: pg_ep.clone(),
         ch: ch_ep.clone(),
-        slot: slot_name,
+        slot: slot_name.clone(),
         publication: pub_name,
         tables: cdc_tables,
+        emit_lsn: config.tables.iter().filter(|t| t.emit_lsn).map(|t| t.name.clone()).collect(),
+        journal: journal.clone(),
         batch_size: config.settings.batch_size,
         flush_interval: Duration::from_secs(config.settings.flush_interval_secs),
         binary: config.settings.binary,
@@ -904,7 +1014,25 @@ pub fn run_mirror(config: &MirrorConfig, pg_ep: &PgEndpoint, ch_ep: &ChEndpoint)
         info!("All tables passed integrity check.");
     }
 
+    journal.record(&ch, Event::RunEnd, Entry {
+        lsn: slot_confirmed_lsn(&pg, &slot_name)?,
+        ..Default::default()
+    })?;
+
     Ok(())
+}
+
+/// The slot's `confirmed_flush_lsn` as a number, for the journal.
+fn slot_confirmed_lsn(pg: &PgClient, slot: &str) -> Result<u64> {
+    let rows = pg.query(&format!(
+        "SELECT (confirmed_flush_lsn - '0/0'::pg_lsn)::numeric::text \
+         FROM pg_replication_slots WHERE slot_name = '{}'",
+        slot
+    ))?;
+    let v = rows.first().and_then(|r| r.first())
+        .with_context(|| format!("Replication slot '{}' not found", slot))?;
+    v.parse::<u64>()
+        .with_context(|| format!("Unparseable confirmed_flush_lsn for slot '{}': {:?}", slot, v))
 }
 
 /// Check the configured timezone exists in ClickHouse and does not observe DST.

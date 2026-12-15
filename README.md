@@ -60,8 +60,12 @@ settings:
 tables:
   - users
   - orders
-  - products
+  - name: products       # map form, for per-table options
+    emit_lsn: true       # fill the source position columns (see below)
 ```
+
+A table entry is a bare name or a map with `name:` and options; unknown keys
+are rejected, and a table may be listed only once.
 
 ### Credentials
 
@@ -148,6 +152,69 @@ Query with deduplication:
 ```sql
 SELECT * FROM my_table FINAL WHERE _pg2ch_is_deleted = 0
 ```
+
+### Source position columns (`emit_lsn: true`)
+
+`_pg2ch_version` orders rows the way they were *applied*, and that is not
+the order they happened in PostgreSQL. Two normal behaviours reorder them:
+after a reload, the same run's CDC replays changes older than the reload's
+snapshot; and after a failed run, the next one replays everything since the
+last confirmed position, rows already written included. For the mirror
+`FINAL` hides both. A consumer that reads every row — a materialized view
+building history, say — cannot.
+
+A table with `emit_lsn: true` gets two more columns, filled on every row:
+
+| Column | CDC row | Reload row |
+|---|---|---|
+| `_pg2ch_lsn UInt64` | commit LSN of the transaction | the reload **bound** |
+| `_pg2ch_change_lsn UInt64` | LSN of the change record itself | the same bound |
+
+- `(_pg2ch_lsn, _pg2ch_change_lsn)` is a total source order per key, and
+  replaying the WAL reproduces it exactly, so replayed duplicates compare
+  equal. The commit LSN alone is not enough: one transaction can change a key
+  twice, and a flush can fall between the two rows.
+- The **bound** is `pg_current_wal_flush_lsn()` taken just before the
+  table's load query. Every transaction committed below it is in the loaded
+  rows, so a CDC row with a lower commit LSN is already contained in the
+  reload. Transactions committing between the bound and the load's snapshot
+  are in the reload *and* come back through CDC: duplicates, never gaps.
+  One residual window: a commit whose WAL record is below the bound but which
+  is not yet visible when the snapshot is taken (between flushing the commit
+  record and publishing it in the proc array, normally well under a
+  millisecond) would be treated as contained when it is not.
+- Opting in is a metadata-only `ADD COLUMN … DEFAULT 0` at the start of the
+  next run, with no reload. Rows written before keep 0 = "position unknown";
+  pg2ch never writes 0 on an opted-in table, and refuses to (the run fails)
+  if a position is ever unknown.
+- Opting out stops filling the columns but leaves them in place. Drop
+  anything that reads them first: a table later recreated for schema drift
+  comes back without them.
+- **Deploy the binary before the config that uses the map form**: an older
+  binary cannot parse it and fails every run of that mirror.
+
+### Lifecycle journal
+
+Every run records what an insert-driven consumer cannot see in
+`<destination database>._pg2ch_journal`, shared by every mirror writing to
+that database:
+
+| `event` | Written | `reason` | `lsn` / `change_lsn` | `rows` |
+|---|---|---|---|---|
+| `run_start` | before anything is truncated, dropped or loaded | | slot's confirmed LSN in | |
+| `table_recreated` | before DROP + CREATE of a drifted table | `name drift` / `type drift` | | |
+| `truncate` | before `TRUNCATE` of a table about to be reloaded | `reload` | | |
+| `reload_begin` | before a table's load query | `CREATE + LOAD`, `LOAD`, `IncompleteLoad`, `ReAdded`, `SchemaDrift`, `type drift` | the bound | |
+| `reload_end` | after the load succeeded | same | the bound | rows loaded |
+| `truncate` | before applying a PostgreSQL `TRUNCATE` from the WAL — **no reload follows**, the transaction's re-inserts repopulate the table | `wal` | commit LSN / the TRUNCATE record's LSN | |
+| `run_end` | after CDC and the integrity check | | slot's confirmed LSN out | |
+
+A failed journal write fails the run. Events are written before the act they
+announce, so an unmatched event means something: `run_start` without
+`run_end` is a failed or killed run, `reload_begin` without `reload_end` an
+interrupted load (which the next run may accept as complete under the 80 %
+partial-load rule — the journal is where that stays visible). `at` is the
+ClickHouse server clock. No TTL: it is a handful of rows per run.
 
 ### Timestamps and timezones
 
@@ -498,6 +565,7 @@ The target machine must have these libraries installed. On most Linux distributi
 | `src/pg.rs` | PostgreSQL client (libpq FFI wrapper, two methods: `execute`, `query`) |
 | `src/clickhouse.rs` | ClickHouse HTTP client and CDC batch accumulator |
 | `src/config.rs` | YAML config deserialization |
+| `src/journal.rs` | Lifecycle journal (`_pg2ch_journal`): run, reload and truncate events |
 
 ## License
 

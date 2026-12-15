@@ -77,7 +77,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 
-use pg2ch_cdc::clickhouse::{CdcBatch, ChClient};
+use pg2ch_cdc::clickhouse::{CdcBatch, ChClient, SourcePos};
+use pg2ch_cdc::journal::{Entry, Event, Journal};
 use pg2ch_cdc::config::{ChEndpoint, PgEndpoint};
 use pg2ch_cdc::pg::PgClient;
 use pg2ch_cdc::pgoutput::{decode_pgoutput, PgoutputMessage, RelationInfo};
@@ -180,6 +181,10 @@ pub struct CdcConfig {
     pub publication: String,
     /// PG table name → CH table name (e.g. "csco_ipcd" → "db_providers_2.csco_ipcd")
     pub tables: Vec<(String, String)>,
+    /// PG tables that fill `_pg2ch_lsn` / `_pg2ch_change_lsn` (`emit_lsn: true`).
+    pub emit_lsn: HashSet<String>,
+    /// Where a TRUNCATE replicated from PostgreSQL is announced.
+    pub journal: Journal,
     pub batch_size: usize,
     pub flush_interval: Duration,
     pub binary: bool,
@@ -195,6 +200,7 @@ pub struct CdcConfig {
 
 fn process_message(
     msg: PgoutputMessage,
+    pos: SourcePos,
     relations: &mut HashMap<u32, RelationInfo>,
     rel_to_table: &mut HashMap<u32, String>,
     batches: &mut HashMap<String, CdcBatch>,
@@ -262,7 +268,7 @@ fn process_message(
                 format!("INSERT: no table mapping for relation id {}", rel_id)
             })?;
             if let Some(batch) = batches.get_mut(table_name) {
-                batch.add_row(RowKind::Insert, |buf| write_tuple_into(buf, &values, rel));
+                batch.add_row(RowKind::Insert, pos, |buf| write_tuple_into(buf, &values, rel))?;
                 debug!("INSERT into {}: {} values", table_name, values.len());
             } else {
                 *skipped_counts.entry(table_name.clone()).or_insert(0) += 1;
@@ -286,10 +292,10 @@ fn process_message(
                 // We must delete the old PK before inserting the new row, otherwise the
                 // old PK identity becomes a phantom row in ReplacingMergeTree.
                 if let Some(ref old_vals) = old_values {
-                    batch.add_row(RowKind::Delete, |buf| write_delete_row_into(buf, old_vals, rel));
+                    batch.add_row(RowKind::Delete, pos, |buf| write_delete_row_into(buf, old_vals, rel))?;
                     debug!("UPDATE {}: PK changed — deleting old key", table_name);
                 }
-                batch.add_row(RowKind::Update, |buf| write_tuple_into(buf, &new_values, rel));
+                batch.add_row(RowKind::Update, pos, |buf| write_tuple_into(buf, &new_values, rel))?;
                 debug!("UPDATE {}: {} values", table_name, new_values.len());
             } else {
                 *skipped_counts.entry(table_name.clone()).or_insert(0) += 1;
@@ -313,13 +319,13 @@ fn process_message(
             if let Some(batch) = batches.get_mut(table_name) {
                 // 'K' = key-only (default replica identity): fill non-key
                 // columns with defaults. 'O' = full old tuple: write it as-is.
-                batch.add_row(RowKind::Delete, |buf| {
+                batch.add_row(RowKind::Delete, pos, |buf| {
                     if key_or_old == b'K' {
                         write_delete_row_into(buf, &values, rel)
                     } else {
                         write_tuple_into(buf, &values, rel)
                     }
-                });
+                })?;
                 debug!("DELETE from {}", table_name);
             } else {
                 *skipped_counts.entry(table_name.clone()).or_insert(0) += 1;
@@ -406,10 +412,9 @@ pub fn drain_cdc(cfg: &CdcConfig) -> Result<u64> {
         }
 
         debug!("CDC target: {} → {} ({} columns)", pg_table, ch_table, ch_columns.len());
-        batches.insert(
-            pg_table.clone(),
-            CdcBatch::new(ch_table.clone(), ch_columns, cfg.batch_size, cfg.flush_interval),
-        );
+        let mut batch = CdcBatch::new(ch_table.clone(), ch_columns, cfg.batch_size, cfg.flush_interval);
+        batch.set_emit_lsn(cfg.emit_lsn.contains(pg_table));
+        batches.insert(pg_table.clone(), batch);
     }
 
     if batches.is_empty() {
@@ -610,7 +615,17 @@ pub fn drain_cdc(cfg: &CdcConfig) -> Result<u64> {
                                 PgoutputMessage::Commit => open_xact = None,
                                 _ => {}
                             }
-                            process_message(msg, &mut relations, &mut rel_to_table, &mut batches, &expected_oids, &mut stale_rel_ids, &mut skipped_counts)?;
+                            // The commit LSN comes from BEGIN (pgoutput sends
+                            // a transaction only once it has committed, so it
+                            // is known before the first change). The change's
+                            // own LSN is this message's `dataStart`. A message
+                            // outside a transaction gets 0, which a table with
+                            // emit_lsn refuses to write.
+                            let pos = SourcePos {
+                                lsn: open_xact.as_ref().map_or(0, |x| x.commit_lsn),
+                                change_lsn: wal_start,
+                            };
+                            process_message(msg, pos, &mut relations, &mut rel_to_table, &mut batches, &expected_oids, &mut stale_rel_ids, &mut skipped_counts)?;
                         }
                         None => {
                             if !payload.is_empty() {
@@ -642,6 +657,19 @@ pub fn drain_cdc(cfg: &CdcConfig) -> Result<u64> {
                                                 }
                                             };
                                             let ch_table = batch.ch_table_name().to_string();
+                                            // Announce it before acting. A materialized view
+                                            // on the mirror never sees a TRUNCATE, and no
+                                            // reload follows this one: the same transaction's
+                                            // re-inserts repopulate the table. The position
+                                            // lets a consumer close every key that was not
+                                            // re-inserted, in source order.
+                                            cfg.journal.record(&ch, Event::Truncate, Entry {
+                                                table: &table_name,
+                                                reason: "wal",
+                                                lsn: open_xact.as_ref().map_or(0, |x| x.commit_lsn),
+                                                change_lsn: wal_start,
+                                                rows: 0,
+                                            })?;
                                             let dropped = batch.pending_count();
                                             batch.discard_pending();
                                             ch.query(&format!("TRUNCATE TABLE {} SYNC", ch_table))?;

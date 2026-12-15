@@ -362,6 +362,23 @@ fn urlencoding_encode(s: &str) -> String {
 
 // ── Batch accumulator ───────────────────────────────────────────────────
 
+/// The source position columns, in the order `add_row` writes them.
+pub const LSN_COLUMNS: [&str; 2] = ["_pg2ch_lsn", "_pg2ch_change_lsn"];
+
+/// Where in the source WAL a row's change came from.
+///
+/// `lsn` is the commit LSN of its transaction; `change_lsn` the LSN of the
+/// change record itself. Ordered as a pair, they are a total source order per
+/// key, and replaying the WAL reproduces them exactly — which is what lets a
+/// consumer drop replayed duplicates and rows older than a reload. Commit LSN
+/// alone is not enough: one transaction can change a key twice, and a flush
+/// can fall between the two rows.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SourcePos {
+    pub lsn: u64,
+    pub change_lsn: u64,
+}
+
 pub struct CdcBatch {
     ch_table: String,
     columns: Vec<String>,
@@ -376,6 +393,10 @@ pub struct CdcBatch {
     last_flush: Instant,
     version_counter: u64,
     rel_id: u32,
+    /// Fill `_pg2ch_lsn` / `_pg2ch_change_lsn` (the table opted in with
+    /// `emit_lsn: true`). Off, the two columns are not sent at all, so a
+    /// table that does not have them is unaffected.
+    emit_lsn: bool,
     pub total_applied: u64,
     pub total_inserts: u64,
     pub total_updates: u64,
@@ -403,6 +424,7 @@ impl CdcBatch {
             last_flush: Instant::now(),
             version_counter: now_ns,
             rel_id: 0,
+            emit_lsn: false,
             total_applied: 0,
             total_inserts: 0,
             total_updates: 0,
@@ -423,6 +445,15 @@ impl CdcBatch {
         self.rel_id = id;
     }
 
+    /// Opt this table in to the source position columns.
+    pub fn set_emit_lsn(&mut self, on: bool) {
+        self.emit_lsn = on;
+    }
+
+    pub fn emits_lsn(&self) -> bool {
+        self.emit_lsn
+    }
+
     // `_pg2ch_synced_at` is deliberately not sent: the column's
     // `DEFAULT now64()` fills it server-side. Sending a wall clock computed
     // here would be reinterpreted against the column's timezone and land an
@@ -437,8 +468,25 @@ impl CdcBatch {
     /// tab or newline — `types::write_tuple_into` and
     /// `types::write_delete_row_into` do exactly that. The meta columns and
     /// the row terminator are appended here, so they can never be forgotten.
-    pub fn add_row<F: FnOnce(&mut String)>(&mut self, kind: RowKind, write_fields: F) {
+    ///
+    /// `pos` is written only when the table emits LSNs, and must then be
+    /// known: a 0 would read downstream as "written before the columns
+    /// existed", which is a lie for a row written now, and the consumer's
+    /// ordering would silently drop or misplace it. So it is an error.
+    pub fn add_row<F: FnOnce(&mut String)>(
+        &mut self,
+        kind: RowKind,
+        pos: SourcePos,
+        write_fields: F,
+    ) -> anyhow::Result<()> {
         use std::fmt::Write;
+        if self.emit_lsn && (pos.lsn == 0 || pos.change_lsn == 0) {
+            anyhow::bail!(
+                "{}: emit_lsn is on but the source position of a {:?} row is unknown \
+                 (commit lsn {}, change lsn {}). Refusing to write a 0 position.",
+                self.ch_table, kind, pos.lsn, pos.change_lsn
+            );
+        }
         self.version_counter += 1;
         match kind {
             RowKind::Insert => self.total_inserts += 1,
@@ -448,12 +496,17 @@ impl CdcBatch {
         write_fields(&mut self.tsv);
         let _ = write!(
             self.tsv,
-            "\t{}\t{}\t{}\n",
+            "\t{}\t{}\t{}",
             self.rel_id,
             if matches!(kind, RowKind::Delete) { 1 } else { 0 },
             self.version_counter
         );
+        if self.emit_lsn {
+            let _ = write!(self.tsv, "\t{}\t{}", pos.lsn, pos.change_lsn);
+        }
+        self.tsv.push('\n');
         self.row_count += 1;
+        Ok(())
     }
 
     pub fn should_flush(&self) -> bool {
@@ -483,6 +536,7 @@ impl CdcBatch {
             .iter()
             .map(|s| s.as_str())
             .chain(["_pg2ch_rel_id", "_pg2ch_is_deleted", "_pg2ch_version"])
+            .chain(if self.emit_lsn { &LSN_COLUMNS[..] } else { &[] }.iter().copied())
             .collect::<Vec<&str>>()
             .join(", ")
     }
@@ -768,15 +822,15 @@ mod tests {
         // column containing the two characters \N silently became NULL.
         // Found by tests/test_tsv_escaping.sh on 2026-09-16.
         let mut b = batch(&["v"]);
-        b.add_row(RowKind::Insert, |buf| tsv_escape_into(buf, "\\N")); // a real value
-        b.add_row(RowKind::Insert, |buf| buf.push_str("\\N"));         // an actual NULL
+        b.add_row(RowKind::Insert, SourcePos::default(), |buf| tsv_escape_into(buf, "\\N")).unwrap(); // a real value
+        b.add_row(RowKind::Insert, SourcePos::default(), |buf| buf.push_str("\\N")).unwrap();         // an actual NULL
         assert_eq!(b.tsv_payload(), "\\\\N\t42\t0\t101\n\\N\t42\t0\t102\n");
     }
 
     #[test]
     fn separators_inside_a_value_cannot_break_the_row() {
         let mut b = batch(&["v"]);
-        b.add_row(RowKind::Insert, |buf| tsv_escape_into(buf, "a\tb\nc\\d"));
+        b.add_row(RowKind::Insert, SourcePos::default(), |buf| tsv_escape_into(buf, "a\tb\nc\\d")).unwrap();
         // One row, one line: the tab and newline are escaped, not emitted raw.
         let out = b.tsv_payload();
         assert_eq!(out, "a\\tb\\nc\\\\d\t42\t0\t101\n");
@@ -789,18 +843,18 @@ mod tests {
         // Paired with dropping input_format_tsv_empty_as_default: the empty
         // field must reach ClickHouse as an empty string, not the default.
         let mut b = batch(&["v"]);
-        b.add_row(RowKind::Insert, |buf| tsv_escape_into(buf, ""));
+        b.add_row(RowKind::Insert, SourcePos::default(), |buf| tsv_escape_into(buf, "")).unwrap();
         assert_eq!(b.tsv_payload(), "\t42\t0\t101\n");
     }
 
     #[test]
     fn a_delete_marks_the_row_and_keeps_the_key() {
         let mut b = batch(&["k", "v"]);
-        b.add_row(RowKind::Delete, |buf| {
+        b.add_row(RowKind::Delete, SourcePos::default(), |buf| {
             tsv_escape_into(buf, "key1");
             buf.push('\t');
             tsv_escape_into(buf, "");
-        });
+        }).unwrap();
         // is_deleted = 1, key preserved.
         assert_eq!(b.tsv_payload(), "key1\t\t42\t1\t101\n");
     }
@@ -808,7 +862,7 @@ mod tests {
     #[test]
     fn utf8_passes_through_untouched() {
         let mut b = batch(&["v"]);
-        b.add_row(RowKind::Insert, |buf| tsv_escape_into(buf, "héllo — 日本語 🚀"));
+        b.add_row(RowKind::Insert, SourcePos::default(), |buf| tsv_escape_into(buf, "héllo — 日本語 🚀")).unwrap();
         assert_eq!(b.tsv_payload(), "héllo — 日本語 🚀\t42\t0\t101\n");
     }
 
@@ -816,5 +870,39 @@ mod tests {
     fn column_list_appends_the_meta_columns_in_order() {
         let b = batch(&["a", "b"]);
         assert_eq!(b.column_list(), "a, b, _pg2ch_rel_id, _pg2ch_is_deleted, _pg2ch_version");
+    }
+
+    #[test]
+    fn emit_lsn_appends_the_source_position_after_the_meta_columns() {
+        let mut b = batch(&["k", "v"]);
+        b.set_emit_lsn(true);
+        assert_eq!(
+            b.column_list(),
+            "k, v, _pg2ch_rel_id, _pg2ch_is_deleted, _pg2ch_version, _pg2ch_lsn, _pg2ch_change_lsn"
+        );
+        let pos = SourcePos { lsn: 900, change_lsn: 850 };
+        b.add_row(RowKind::Update, pos, |buf| buf.push_str("k1\tx")).unwrap();
+        b.add_row(RowKind::Delete, pos, |buf| buf.push_str("k1\t")).unwrap();
+        assert_eq!(b.tsv_payload(), "k1\tx\t42\t0\t101\t900\t850\nk1\t\t42\t1\t102\t900\t850\n");
+    }
+
+    #[test]
+    fn without_emit_lsn_the_position_is_not_sent() {
+        let mut b = batch(&["v"]);
+        b.add_row(RowKind::Insert, SourcePos { lsn: 9, change_lsn: 8 }, |buf| buf.push_str("x")).unwrap();
+        assert_eq!(b.tsv_payload(), "x\t42\t0\t101\n");
+        assert!(!b.column_list().contains("_pg2ch_lsn"));
+    }
+
+    #[test]
+    fn emit_lsn_refuses_an_unknown_position() {
+        for pos in [SourcePos::default(), SourcePos { lsn: 5, change_lsn: 0 }, SourcePos { lsn: 0, change_lsn: 5 }] {
+            let mut b = batch(&["v"]);
+            b.set_emit_lsn(true);
+            let e = b.add_row(RowKind::Insert, pos, |buf| buf.push_str("x")).unwrap_err().to_string();
+            assert!(e.contains("Refusing to write a 0 position"), "{}", e);
+            assert_eq!(b.pending_count(), 0, "a refused row must not be buffered");
+            assert_eq!(b.tsv_payload(), "");
+        }
     }
 }

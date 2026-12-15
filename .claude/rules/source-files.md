@@ -7,8 +7,9 @@
 | `secrets.rs` | Secrets file reader (`KEY=VALUE`), strict: missing file/key or malformed line is fatal |
 | `orchestrator.rs` | Diff report, create tables, parallel initial loads with progress monitoring, snapshot LSN, partial load detection, drain CDC, post-CDC integrity check |
 | `cdc.rs` | Replication protocol: start slot, read WAL, multi-table message routing, drain to target LSN |
-| `clickhouse.rs` | HTTP(S) client (custom CA via `CH_<S>_CA_CERT`; pins `session_timezone` on every request), CdcBatch accumulator, TSV escaping, DateTime type-string timezone pinning |
+| `clickhouse.rs` | HTTP(S) client (custom CA via `CH_<S>_CA_CERT`; pins `session_timezone` on every request), CdcBatch accumulator (source position columns when `emit_lsn`), TSV escaping, DateTime type-string timezone pinning |
 | `pg.rs` | Thin libpq wrapper: `execute(sql)` and `query(sql) → Vec<Vec<String>>`; `conninfo()` quotes every value |
+| `journal.rs` | Lifecycle journal `<db>._pg2ch_journal`: run/reload/truncate/recreate events, fail-closed, written before the act |
 | `pgoutput.rs` | Binary pgoutput protocol parser (Relation/Insert/Update/Delete/Begin/Commit) |
 | `types.rs` | PG→CH type conversion: text mode, binary wire format, numeric. Timestamps are forwarded verbatim — ClickHouse resolves them |
 
@@ -49,7 +50,8 @@ settings:
 
 tables:
   - table_a
-  - table_b
+  - name: table_b
+    emit_lsn: true           # fill _pg2ch_lsn / _pg2ch_change_lsn (README "Source position columns")
   # - table_c              # commented = excluded
 ```
 

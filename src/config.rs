@@ -50,7 +50,58 @@ pub struct MirrorConfig {
     pub destination: DestinationConfig,
     #[serde(default)]
     pub settings: Settings,
-    pub tables: Vec<String>,
+    pub tables: Vec<TableEntry>,
+}
+
+/// One entry of `tables:`. Either a bare name, as every config has always
+/// written it, or a map carrying per-table options:
+///
+/// ```yaml
+/// tables:
+///   - plain_table
+///   - name: tracked_table
+///     emit_lsn: true
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableEntry {
+    pub name: String,
+    /// Fill `_pg2ch_lsn` / `_pg2ch_change_lsn` on every row written to this
+    /// table: the source position of the change, deterministic on replay.
+    /// Opt-in, so a mirror pays for the two columns only where a consumer
+    /// needs source order. See README "Source position columns".
+    pub emit_lsn: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TableOptions {
+    name: String,
+    #[serde(default)]
+    emit_lsn: bool,
+}
+
+impl<'de> Deserialize<'de> for TableEntry {
+    // Hand-written rather than `#[serde(untagged)]`: untagged reports every
+    // mistake in a map entry (a typo'd key, a non-bool) as the useless "did not
+    // match any variant". Here the map goes through `TableOptions`, whose
+    // `deny_unknown_fields` names the offending key.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = TableEntry;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a table name, or a map with `name:` and options")
+            }
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<TableEntry, E> {
+                Ok(TableEntry { name: s.to_string(), emit_lsn: false })
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, m: M) -> Result<TableEntry, M::Error> {
+                let o = TableOptions::deserialize(serde::de::value::MapAccessDeserializer::new(m))?;
+                Ok(TableEntry { name: o.name, emit_lsn: o.emit_lsn })
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 /// Reject an explicitly-empty timezone at config-load time.
@@ -410,13 +461,33 @@ impl MirrorConfig {
         let config: MirrorConfig = serde_yaml::from_str(&contents)
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
 
-        if config.tables.is_empty() {
-            anyhow::bail!("No tables specified in config file: {}", path.display());
-        }
-        validate_timezone(&config.store_naive_timestamps_as_timezone)
-            .with_context(|| format!("In config file: {}", path.display()))?;
-
+        config.validate().with_context(|| format!("In config file: {}", path.display()))?;
         Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.tables.is_empty() {
+            anyhow::bail!("No tables specified");
+        }
+        // A table listed twice could carry two different `emit_lsn` values,
+        // and which one won would depend on lookup order.
+        let mut seen = std::collections::HashSet::new();
+        for t in &self.tables {
+            if !seen.insert(t.name.as_str()) {
+                anyhow::bail!("Table `{}` is listed more than once in `tables:`", t.name);
+            }
+        }
+        validate_timezone(&self.store_naive_timestamps_as_timezone)
+    }
+
+    /// Source table names, in config order.
+    pub fn table_names(&self) -> impl Iterator<Item = &str> {
+        self.tables.iter().map(|t| t.name.as_str())
+    }
+
+    /// Whether `table` opted in to the source position columns.
+    pub fn emits_lsn(&self, table: &str) -> bool {
+        self.tables.iter().any(|t| t.name == table && t.emit_lsn)
     }
 
     /// Resolve `source:` and `destination:` to connections.
@@ -641,5 +712,69 @@ CH_NOCA_WRITER_PASSWORD=p
         for out in [format!("{:?}", s), format!("{:?}", d), format!("{:?}", pg), format!("{:?}", ch)] {
             assert!(!out.contains("SECRETXYZ"), "{}", out);
         }
+    }
+}
+
+#[cfg(test)]
+mod table_entry_tests {
+    use super::*;
+
+    fn tables(yaml: &str) -> Result<Vec<TableEntry>, serde_yaml::Error> {
+        serde_yaml::from_str(yaml)
+    }
+
+    #[test]
+    fn plain_names_still_parse() {
+        let t = tables("- a\n- b\n").unwrap();
+        assert_eq!(t, vec![
+            TableEntry { name: "a".into(), emit_lsn: false },
+            TableEntry { name: "b".into(), emit_lsn: false },
+        ]);
+    }
+
+    #[test]
+    fn map_entry_carries_emit_lsn() {
+        let t = tables("- a\n- name: b\n  emit_lsn: true\n- name: c\n").unwrap();
+        assert!(!t[0].emit_lsn);
+        assert_eq!(t[1], TableEntry { name: "b".into(), emit_lsn: true });
+        assert_eq!(t[2], TableEntry { name: "c".into(), emit_lsn: false });
+    }
+
+    #[test]
+    fn typo_in_a_map_entry_names_the_key() {
+        let e = tables("- name: b\n  emit_lns: true\n").unwrap_err().to_string();
+        assert!(e.contains("emit_lns"), "{}", e);
+    }
+
+    #[test]
+    fn map_entry_without_name_is_an_error() {
+        assert!(tables("- emit_lsn: true\n").is_err());
+    }
+
+    fn config(tables_yaml: &str) -> MirrorConfig {
+        serde_yaml::from_str(&format!(
+            "mirror_name: m\n\
+             source: {{ server: s, role: r, database: d, schema: sc }}\n\
+             destination: {{ server: c, role: w, database: db }}\n\
+             tables:\n{}",
+            tables_yaml
+        )).unwrap()
+    }
+
+    #[test]
+    fn emits_lsn_is_per_table() {
+        let c = config("  - a\n  - name: b\n    emit_lsn: true\n");
+        c.validate().unwrap();
+        assert!(!c.emits_lsn("a"));
+        assert!(c.emits_lsn("b"));
+        assert!(!c.emits_lsn("not_listed"));
+        assert_eq!(c.table_names().collect::<Vec<_>>(), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn duplicate_table_is_rejected() {
+        let c = config("  - a\n  - name: a\n    emit_lsn: true\n");
+        let e = c.validate().unwrap_err().to_string();
+        assert!(e.contains("more than once"), "{}", e);
     }
 }

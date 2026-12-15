@@ -12,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use pg2ch_cdc::clickhouse::{CdcBatch, RowKind};
+use pg2ch_cdc::clickhouse::{CdcBatch, RowKind, SourcePos};
 use pg2ch_cdc::pgoutput::{decode_pgoutput, ColumnInfo, PgoutputMessage, RelationInfo, TupleData};
 use pg2ch_cdc::types::write_tuple_into;
 
@@ -120,7 +120,8 @@ fn main() {
     let mut done = 0usize;
     while done < total {
         for r in &rows {
-            batch.add_row(RowKind::Insert, |buf| write_tuple_into(buf, r, &rel));
+            batch.add_row(RowKind::Insert, SourcePos::default(), |buf| write_tuple_into(buf, r, &rel))
+                .expect("emit_lsn is off");
             done += 1;
             if batch.pending_count() >= BATCH {
                 // What flush() would POST, then the same reset, without a server.
