@@ -7,10 +7,10 @@ set -euo pipefail
 # Covers:
 #   1. A table without emit_lsn gets no LSN columns; one with it gets both,
 #      filled with the reload bound on the initial load.
-#   2. Two UPDATEs of one key in one transaction: same commit LSN, distinct
-#      and increasing change LSNs, all inside the transaction's WAL span. This
-#      is the assumption the whole ordering rests on (the change LSN is the
-#      CopyData 'w' dataStart).
+#   2. Several changes in one transaction: same commit LSN, change LSNs in
+#      source order, all inside the transaction's WAL span. This is the
+#      assumption the whole ordering rests on (the change LSN is the CopyData
+#      'w' dataStart).
 #   3. A PostgreSQL TRUNCATE + re-insert in one transaction: the journal's
 #      `truncate` event sorts before the re-inserted row, at the same commit
 #      LSN.
@@ -139,31 +139,36 @@ done
 RS=$(ch_val "SELECT countIf(event='run_start') - countIf(event='run_end') FROM $CH_DATABASE._pg2ch_journal")
 expect "every run_start has a run_end" "0" "$RS"
 
-echo "=== Step 3: two updates of one key in one transaction ==="
+echo "=== Step 3: several changes in one transaction ==="
+# Keys 1 and 2 are updated in one transaction, key 1 twice. ClickHouse
+# collapses same-key rows inside one INSERT block (ReplacingMergeTree with
+# optimize_on_insert, the default), so key 1's intermediate 'x' never reaches
+# the mirror table; the ordering is asserted across keys 2 and 1 instead.
 BEFORE=$(pg_val "SELECT (pg_current_wal_lsn() - '0/0'::pg_lsn)::numeric")
 $PSQL <<SQL
 BEGIN;
 UPDATE $SCHEMA.tracked SET v = 'x' WHERE id = 1;
+UPDATE $SCHEMA.tracked SET v = 'z' WHERE id = 2;
 UPDATE $SCHEMA.tracked SET v = 'y' WHERE id = 1;
 COMMIT;
 SQL
 AFTER=$(pg_val "SELECT (pg_current_wal_lsn() - '0/0'::pg_lsn)::numeric")
 "$BIN_DIR/pg2ch_cdc" --config "$MIRROR_CONFIG" --plain
 
-ROWS=$(ch_query "SELECT v, _pg2ch_lsn, _pg2ch_change_lsn FROM $CH_DATABASE.tracked WHERE id = 1 AND _pg2ch_version > 0 ORDER BY _pg2ch_version FORMAT TSV")
+ROWS=$(ch_query "SELECT id, v, _pg2ch_lsn, _pg2ch_change_lsn FROM $CH_DATABASE.tracked WHERE id IN (1, 2) AND _pg2ch_version > 0 ORDER BY id FORMAT TSV")
 echo "$ROWS"
-expect "two CDC rows for id=1" "2" "$(echo "$ROWS" | wc -l | tr -d ' ')"
-read -r V1 L1 C1 <<<"$(echo "$ROWS" | sed -n 1p)"
-read -r V2 L2 C2 <<<"$(echo "$ROWS" | sed -n 2p)"
-expect "apply order" "x y" "$V1 $V2"
-expect "same commit LSN" "$L1" "$L2"
-[ "$C1" -lt "$C2" ] || fail "change LSNs not increasing: $C1 then $C2"
-[ "$BEFORE" -lt "$C1" ] || fail "change LSN $C1 is not after the pre-transaction position $BEFORE"
-[ "$C2" -lt "$L1" ] || fail "change LSN $C2 is not below the commit LSN $L1"
+read -r _ V1 L1 C1 <<<"$(echo "$ROWS" | grep -P '^1\t')"
+read -r _ V2 L2 C2 <<<"$(echo "$ROWS" | grep -P '^2\t')"
+expect "key 1 ends on its last value" "y" "$V1"
+expect "key 2 value" "z" "$V2"
+expect "same commit LSN for the whole transaction" "$L1" "$L2"
+# Key 2's update comes between key 1's two updates, so it sorts before key 1's
+# surviving (last) change.
+[ "$C2" -lt "$C1" ] || fail "change LSNs out of source order: key 2 at $C2, key 1's last at $C1"
+[ "$BEFORE" -lt "$C2" ] || fail "change LSN $C2 is not after the pre-transaction position $BEFORE"
+[ "$C1" -lt "$L1" ] || fail "change LSN $C1 is not below the commit LSN $L1"
 [ "$L1" -le "$AFTER" ] || fail "commit LSN $L1 is after the post-commit position $AFTER"
-echo "  ok: $BEFORE < $C1 < $C2 < $L1 <= $AFTER"
-LAST=$(ch_val "SELECT argMax(v, (_pg2ch_lsn, _pg2ch_change_lsn)) FROM $CH_DATABASE.tracked WHERE id = 1")
-expect "source order ends on the last value" "y" "$LAST"
+echo "  ok: $BEFORE < $C2 (key 2) < $C1 (key 1, last) < $L1 (commit) <= $AFTER"
 ZERO=$(ch_val "SELECT count() FROM $CH_DATABASE.tracked WHERE _pg2ch_version > 0 AND (_pg2ch_lsn = 0 OR _pg2ch_change_lsn = 0)")
 expect "no CDC row without a position" "0" "$ZERO"
 
